@@ -349,6 +349,7 @@ const CVS_PROMO_SELECT = `
 app.get('/api/months', async (req, res) => {
   try {
     if (isCvsStore(req.query.store_name)) {
+      res.set('X-Promo-Source', 'cvs');
       const r = await pool.query(
         'SELECT month_table, MAX(month_key) AS k FROM cvs_promotions GROUP BY month_table ORDER BY k DESC NULLS LAST, month_table DESC'
       );
@@ -379,6 +380,7 @@ app.get('/api/promotions', async (req, res) => {
   try {
     // Chuỗi CVS: lấy từ bảng CTKM riêng (cùng định dạng trả về với bảng promotions chung)
     if (isCvsStore(store_name)) {
+      res.set('X-Promo-Source', 'cvs');
       const p = [];
       let q = CVS_PROMO_SELECT + ' WHERE 1=1';
       if (month) { p.push(month); q += ` AND month_table = $${p.length}`; }

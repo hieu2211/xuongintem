@@ -594,6 +594,12 @@ function App() {
 
   // Cửa hàng chuỗi CVS (tên bắt đầu bằng "CVS") dùng bộ CTKM riêng → danh sách tháng riêng
   const isCvsStore = /^CVS\b/i.test(String(selectedStore || '').trim());
+  // Máy chủ có thật sự trả CTKM riêng CVS không (header X-Promo-Source: cvs). Nếu không → máy chủ
+  // đang chạy bản cũ, sẽ trả nhầm CTKM chung (SJS/FC/SKK) → chặn tải để tránh in nhầm tem.
+  const [cvsServerOk, setCvsServerOk] = useState(true);
+  const CVS_SERVER_OLD_MSG = 'Máy chủ chưa cập nhật CTKM riêng của chuỗi CVS nên đang trả về CTKM chung (SJS/FC/SKK). '
+    + 'Đã dừng để tránh in nhầm tem. Hãy khởi động lại web server rồi tải lại trang.';
+  const isWrongSourceForCvs = (response) => isCvsStore && response.headers.get('X-Promo-Source') !== 'cvs';
 
   // Fetch months (tải lại khi chuyển giữa cửa hàng CVS và cửa hàng khác)
   useEffect(() => {
@@ -602,6 +608,7 @@ function App() {
         const url = isCvsStore ? '/api/months?store_name=' + encodeURIComponent(selectedStore) : '/api/months';
         const response = await fetch(url);
         if (response.ok) {
+          setCvsServerOk(!isCvsStore || response.headers.get('X-Promo-Source') === 'cvs');
           const data = await response.json();
           setMonths(data);
           setPromoMonth(prev => (data.includes(prev) ? prev : (data[0] || '')));
@@ -795,6 +802,9 @@ function App() {
         }
       }
       const response = await fetch(url);
+      if (response.ok && promoType !== 'Niêm yết' && isWrongSourceForCvs(response)) {
+        return alert(CVS_SERVER_OLD_MSG);
+      }
       if (response.ok) {
         itemsToExport = await response.json();
       } else {
@@ -2456,8 +2466,13 @@ function App() {
                             <option key={m} value={m}>{m}</option>
                           ))}
                         </select>
-                        {isCvsStore && (
+                        {isCvsStore && cvsServerOk && (
                           <p className="mt-1 text-[11px] font-semibold text-[#E0376F]">Đang dùng CTKM riêng của chuỗi CVS</p>
+                        )}
+                        {isCvsStore && !cvsServerOk && (
+                          <p className="mt-1 text-[11px] font-bold text-white bg-red-600 rounded px-2 py-1">
+                            ⚠ Máy chủ chưa cập nhật CTKM CVS (đang trả CTKM chung). Cần khởi động lại web server.
+                          </p>
                         )}
                       </div>
 
