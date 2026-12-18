@@ -2,23 +2,34 @@
 // Nguồn: Lark Base "CTKM CVS" (wiki GnCUwDmoXiH2Xzk6EwtlWDAXgYe → base Lpr8bnM3SaMiPksYh8RlOF3kgJb)
 //
 // Chọn bảng nào để đồng bộ:
-//   - Mặc định: tự lấy các bảng có tên dạng "YYYY.MM ... CVS ..." (vd "2026.12 CTKM CVS .",
-//     "2026.12 CTKM bổ sung CVS"). Tháng mới chỉ cần tạo bảng đúng mẫu tên là tự vào.
+//   - Mặc định: tự lấy MỌI bảng CTKM có tháng + năm 4 số trong tên, ví dụ:
+//       "2026.12 CTKM CVS .", "2026.12 CTKM bổ sung CVS", "1.2027 CTKM CVS", "T1.2027 CTKM CVS",
+//       "CTKM CVS 01/2027" ...
+//     Bảng riêng từng cửa hàng dùng năm 2 số ("7.26 - CTKM CVS KHAI TRƯƠNG VPM", "11.26 - CTKM Xuân Thủy")
+//     và bảng "Item list" KHÔNG bị lấy.
+//     → Tháng mới (vd 1.2027) chỉ cần tạo bảng trên Lark, lần đồng bộ sau tự thêm vào.
 //   - Ghi đè: CVS_PROMO_TABLES=tblxxx,tblyyy trong .env
 //
-// Ghi vào bảng cvs_promotions (cấu trúc riêng, KHÔNG đụng bảng promotions của chuỗi khác).
-// Lấy hết dữ liệu từ Lark trước rồi mới thay dữ liệu trong 1 transaction → Lark lỗi giữa chừng
-// thì dữ liệu cũ vẫn còn nguyên, cửa hàng vẫn in được.
+// Nhãn tháng theo đúng format bảng CTKM chung: "CTKM T12.2026", "CTKM T1.2027".
+// Nhiều bảng cùng tháng (bảng chính + bảng bổ sung) gộp chung 1 tháng.
 //
-// Chạy:  node bot/sync-cvs-promotions.js            (đồng bộ vào DB)
-//        node bot/sync-cvs-promotions.js --dry-run  (chỉ đọc Lark, in thống kê, không ghi DB)
+// Ghi vào bảng cvs_promotions (cấu trúc riêng, KHÔNG đụng bảng promotions của chuỗi khác).
+// Chỉ thay dữ liệu của các tháng đang có trên Lark; tháng cũ đã nạp trước đó được GIỮ NGUYÊN
+// (kể cả khi bảng tháng cũ bị xoá trên Lark). Lấy hết dữ liệu từ Lark trước rồi mới ghi trong
+// 1 transaction → Lark lỗi giữa chừng thì dữ liệu cũ vẫn còn nguyên, cửa hàng vẫn in được.
+//
+// Chạy:  npm run sync:cvs                           (đồng bộ vào DB)
+//        npm run sync:cvs -- --dry-run              (chỉ đọc Lark, in danh sách bảng/tháng, không ghi DB)
+// Hằng ngày: đặt CVS_SYNC_DAILY_AT=06:00 trong .env, server.js tự chạy lệnh này mỗi ngày.
 
 const { Client } = require('pg');
 require('dotenv').config({ path: __dirname + '/../.env' });
 
 const LARK_API = 'https://open.larksuite.com/open-apis';
 const CVS_BASE_TOKEN = process.env.CVS_BASE_TOKEN || 'Lpr8bnM3SaMiPksYh8RlOF3kgJb';
-const CVS_TABLE_NAME_RE = /^(\d{4})\.(\d{1,2})\b.*\bCVS\b/i;
+// Tháng + năm 4 số trong tên bảng: "2026.12" / "2027-1" (năm trước) hoặc "1.2027" / "T01/2027" (tháng trước)
+const YEAR_FIRST_RE = /(?:^|[^\d])(20\d{2})[./-](\d{1,2})(?!\d)/;
+const MONTH_FIRST_RE = /(?:^|[^\d])(\d{1,2})[./-](20\d{2})(?!\d)/;
 
 // ---------- Chuyển đổi giá trị ô Lark → giá trị DB ----------
 
@@ -101,6 +112,7 @@ function mapCvsRecord(fields, table) {
 
   return {
     month_table: table.month,
+    month_key: table.monthKey,
     source_table_id: table.id,
     source_table_name: table.name,
     record_id: fields.record_id || null,
@@ -120,23 +132,33 @@ function mapCvsRecord(fields, table) {
   };
 }
 
-// Tên bảng "2026.12 CTKM CVS ." → tháng "2026.12"
+// Tên bảng → { month: "CTKM T1.2027", key: "2027-01" } ; không có tháng/năm 4 số → null
 function monthFromTableName(name) {
-  const m = CVS_TABLE_NAME_RE.exec(String(name || '').trim());
-  return m ? `${m[1]}.${m[2].padStart(2, '0')}` : null;
+  const s = String(name || '').trim();
+  if (!/CTKM|CVS/i.test(s)) return null;
+  let y, m;
+  let r = YEAR_FIRST_RE.exec(s);
+  if (r) { y = +r[1]; m = +r[2]; } else if ((r = MONTH_FIRST_RE.exec(s))) { m = +r[1]; y = +r[2]; }
+  if (!y || !m || m < 1 || m > 12) return null;
+  return { month: `CTKM T${m}.${y}`, key: `${y}-${String(m).padStart(2, '0')}` };
 }
 
 function selectCvsTables(allTables, overrideIds) {
+  const withMonth = t => {
+    const id = t.table_id || t.id;
+    const mm = monthFromTableName(t.name);
+    return mm ? { id, name: t.name, month: mm.month, monthKey: mm.key } : null;
+  };
   if (overrideIds && overrideIds.length) {
     return overrideIds.map(id => {
-      const t = allTables.find(x => x.table_id === id || x.id === id);
-      const name = t ? t.name : id;
-      return { id, name, month: monthFromTableName(name) || name };
+      const t = allTables.find(x => x.table_id === id || x.id === id) || { id, name: id };
+      const r = withMonth(t);
+      if (!r) throw new Error(`Bảng ${id} ("${t.name}") không có tháng/năm trong tên`);
+      return r;
     });
   }
-  return allTables
-    .map(t => ({ id: t.table_id || t.id, name: t.name, month: monthFromTableName(t.name) }))
-    .filter(t => t.month);
+  return allTables.map(withMonth).filter(Boolean)
+    .sort((a, b) => a.monthKey.localeCompare(b.monthKey) || a.name.localeCompare(b.name));
 }
 
 // ---------- Lark API ----------
@@ -190,7 +212,8 @@ async function listRecords(token, tableId) {
 const CREATE_SQL = `
   CREATE TABLE IF NOT EXISTS cvs_promotions (
     id SERIAL PRIMARY KEY,
-    month_table VARCHAR(20) NOT NULL,
+    month_table VARCHAR(30) NOT NULL,
+    month_key VARCHAR(7),
     source_table_id VARCHAR(32),
     source_table_name VARCHAR(255),
     record_id VARCHAR(32),
@@ -209,20 +232,24 @@ const CREATE_SQL = `
     note TEXT,
     synced_at TIMESTAMP DEFAULT NOW()
   );
+  ALTER TABLE cvs_promotions ADD COLUMN IF NOT EXISTS month_key VARCHAR(7);
+  ALTER TABLE cvs_promotions ALTER COLUMN month_table TYPE VARCHAR(30);
   CREATE INDEX IF NOT EXISTS idx_cvs_promotions_month ON cvs_promotions(month_table);
   CREATE INDEX IF NOT EXISTS idx_cvs_promotions_barcode ON cvs_promotions(barcode);
 `;
 
-const COLS = ['month_table', 'source_table_id', 'source_table_name', 'record_id', 'item_no', 'barcode',
+const COLS = ['month_table', 'month_key', 'source_table_id', 'source_table_name', 'record_id', 'item_no', 'barcode',
   'item_name', 'business_status', 'promo_type', 'retail_price', 'promo_price', 'discount_percent',
   'discount_amount', 'promo_content', 'start_date', 'end_date', 'note'];
 
-// Thay toàn bộ dữ liệu CVS trong 1 transaction
-async function writeCvsPromotions(client, rows) {
+// Thay dữ liệu của các tháng có trong lần đồng bộ này (trong 1 transaction); tháng khác giữ nguyên.
+// months: danh sách nhãn tháng đã đọc từ Lark (kể cả tháng có bảng nhưng 0 dòng → xoá sạch tháng đó).
+async function writeCvsPromotions(client, rows, months) {
+  const monthList = [...new Set(months || rows.map(r => r.month_table))];
   await client.query('BEGIN');
   try {
     await client.query(CREATE_SQL);
-    await client.query('DELETE FROM cvs_promotions');
+    await client.query('DELETE FROM cvs_promotions WHERE month_table = ANY($1::text[])', [monthList]);
     const BATCH = 200;
     for (let i = 0; i < rows.length; i += BATCH) {
       const chunk = rows.slice(i, i + BATCH);
@@ -255,7 +282,8 @@ async function main() {
   const allTables = await listTables(token);
   const override = String(process.env.CVS_PROMO_TABLES || '').split(',').map(s => s.trim()).filter(Boolean);
   const tables = selectCvsTables(allTables, override);
-  if (!tables.length) throw new Error('Không tìm thấy bảng CTKM CVS nào (tên dạng "YYYY.MM ... CVS")');
+  if (!tables.length) throw new Error('Không tìm thấy bảng CTKM CVS nào có tháng/năm trong tên (vd "1.2027 CTKM CVS")');
+  console.log('Tháng tìm thấy trên Lark:', [...new Set(tables.map(t => t.month))].join(', '));
 
   const rows = [];
   for (const t of tables) {
@@ -282,8 +310,11 @@ async function main() {
   });
   await client.connect();
   try {
-    await writeCvsPromotions(client, rows);
-    console.log(`✅ Đồng bộ CVS xong: ${rows.length} dòng từ ${tables.length} bảng.`);
+    const months = [...new Set(tables.map(t => t.month))];
+    await writeCvsPromotions(client, rows, months);
+    const all = await client.query('SELECT month_table, COUNT(*)::int AS n FROM cvs_promotions GROUP BY month_table, month_key ORDER BY month_key');
+    console.log(`✅ Đồng bộ CVS xong: ${rows.length} dòng từ ${tables.length} bảng (${months.join(', ')}).`);
+    console.log('   Dữ liệu CVS trong DB:', all.rows.map(r => `${r.month_table}: ${r.n}`).join(' | '));
   } finally {
     await client.end();
   }

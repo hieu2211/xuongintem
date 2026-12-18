@@ -349,7 +349,9 @@ const CVS_PROMO_SELECT = `
 app.get('/api/months', async (req, res) => {
   try {
     if (isCvsStore(req.query.store_name)) {
-      const r = await pool.query('SELECT DISTINCT month_table FROM cvs_promotions ORDER BY month_table DESC');
+      const r = await pool.query(
+        'SELECT month_table, MAX(month_key) AS k FROM cvs_promotions GROUP BY month_table ORDER BY k DESC NULLS LAST, month_table DESC'
+      );
       return res.json(r.rows.map(x => x.month_table));
     }
     const result = await pool.query('SELECT DISTINCT month_table FROM promotions ORDER BY month_table');
@@ -726,6 +728,52 @@ app.post('/api/tracking/set-role', requireAdmin, async (req, res) => {
   }
 });
 
+// ==========================================
+// 3. ĐỒNG BỘ CTKM CVS HẰNG NGÀY
+// ==========================================
+// Đặt CVS_SYNC_DAILY_AT=HH:MM (giờ Việt Nam) trong .env để server tự chạy bot/sync-cvs-promotions.js
+// mỗi ngày. Bảng tháng mới trên Lark (vd "1.2027 CTKM CVS") sẽ tự được thêm vào ở lần chạy kế tiếp.
+const { execFile } = require('child_process');
+let cvsSyncRunning = false;
+
+function runCvsSync() {
+  if (cvsSyncRunning) return;
+  cvsSyncRunning = true;
+  console.log(`[sync-cvs] Bắt đầu đồng bộ CTKM CVS lúc ${new Date().toISOString()}`);
+  execFile(process.execPath, [path.join(__dirname, 'bot', 'sync-cvs-promotions.js')],
+    { cwd: __dirname, timeout: 10 * 60 * 1000, maxBuffer: 10 * 1024 * 1024 },
+    (err, stdout, stderr) => {
+      cvsSyncRunning = false;
+      if (stdout) console.log('[sync-cvs] ' + stdout.trim().replace(/\n/g, '\n[sync-cvs] '));
+      if (err) console.error('[sync-cvs] Lỗi:', (stderr || err.message).trim());
+    });
+}
+
+// Số mili-giây tới lần HH:MM (giờ VN, UTC+7) kế tiếp
+function msUntilVnTime(hh, mm) {
+  const VN = 7 * 60 * 60 * 1000;
+  const nowVn = new Date(Date.now() + VN);
+  const next = new Date(Date.UTC(nowVn.getUTCFullYear(), nowVn.getUTCMonth(), nowVn.getUTCDate(), hh, mm));
+  if (next <= nowVn) next.setUTCDate(next.getUTCDate() + 1);
+  return next - nowVn;
+}
+
+function scheduleDailyCvsSync() {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(process.env.CVS_SYNC_DAILY_AT || '').trim());
+  if (!m || +m[1] > 23 || +m[2] > 59) {
+    if (process.env.CVS_SYNC_DAILY_AT) console.warn('[sync-cvs] CVS_SYNC_DAILY_AT không hợp lệ (cần HH:MM), bỏ qua lịch.');
+    return;
+  }
+  const hh = +m[1], mm = +m[2];
+  const planNext = () => {
+    const wait = msUntilVnTime(hh, mm);
+    console.log(`[sync-cvs] Lần đồng bộ CVS kế tiếp sau ${Math.round(wait / 60000)} phút (${m[0]} giờ VN).`);
+    setTimeout(() => { runCvsSync(); planNext(); }, wait);
+  };
+  planNext();
+}
+
 app.listen(port, () => {
   console.log(`Server chạy tại http://localhost:${port}`);
+  scheduleDailyCvsSync();
 });
