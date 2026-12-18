@@ -14,6 +14,10 @@ const dbConfig = {
 const APP_ID = process.env.LARK_APP_ID || '';
 // bot/sync-lark-db.js
 const APP_SECRET = process.env.LARK_APP_SECRET;
+if (!APP_ID || !APP_SECRET) {
+  console.error('❌ Thiếu LARK_APP_ID / LARK_APP_SECRET trong .env');
+  process.exit(1);
+}
 const WIKI_TOKEN = process.env.LARK_WIKI_TOKEN || 'L9pmwxRLOidouSkV0PrlyS9NgPd';
 const TABLE_ID = process.env.LARK_TABLE_ID || 'tblYYTZwWwrVpHEM';
 

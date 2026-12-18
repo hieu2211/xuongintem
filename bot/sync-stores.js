@@ -10,7 +10,11 @@ const dbConfig = {
 };
 
 const APP_ID = process.env.LARK_APP_ID || 'cli_aac4ca97b1389ee6';
-const APP_SECRET = process.env.LARK_APP_SECRET || 'PmzXrYpLhKhmPBwgytplkw0NjYWcTBJC';
+const APP_SECRET = process.env.LARK_APP_SECRET;
+if (!APP_ID || !APP_SECRET) {
+  console.error('❌ Thiếu LARK_APP_ID / LARK_APP_SECRET trong .env');
+  process.exit(1);
+}
 const BASE_TOKEN = 'Gl0Bwcit8iLktlkZKyUlMRUbgHd'; // Base Store
 const TABLE_ID = 'tblwva4IuWIvP17f';
 
