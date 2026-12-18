@@ -185,12 +185,12 @@ const StatsModal = ({ isOpen, onClose }) => {
       ['STT', 'Họ và tên', 'Email', 'Vai trò', 'Lượt đăng nhập', 'Số lần in tem (trong kỳ)', 'Lần truy cập cuối', 'Lần đầu đăng nhập']
     ];
     data.users.forEach((u, idx) => {
-      const isHieu = u.open_id === 'ou_07ff157813f7a579760d5e076f2e0860' || (u.email && u.email.toLowerCase() === 'hieuhv2@sakukovietnam.com.vn') || (u.name && u.name.includes('Hoàng Văn Hiếu'));
+      const isHieu = !!u.isSuperAdmin;
       wsUsersData.push([
         idx + 1,
         u.name || '',
         u.email || '',
-        isHieu ? 'Quản trị viên (Hoàng Văn Hiếu)' : (u.role === 'admin' ? 'Quản trị viên (Admin)' : 'Nhân viên'),
+        isHieu ? 'Quản trị viên chính' : (u.role === 'admin' ? 'Quản trị viên (Admin)' : 'Nhân viên'),
         u.login_count || 0,
         u.print_count || 0,
         u.last_login_at ? new Date(u.last_login_at).toLocaleString('vi-VN') : '',
@@ -362,8 +362,8 @@ const StatsModal = ({ isOpen, onClose }) => {
                         <tr><td colSpan="7" className="text-center py-8 text-gray-400">Chưa có người dùng nào đăng nhập</td></tr>
                       ) : (
                         data.users.map(u => {
-                          const isHieu = u.open_id === 'ou_07ff157813f7a579760d5e076f2e0860' || (u.email && u.email.toLowerCase() === 'hieuhv2@sakukovietnam.com.vn') || (u.name && u.name.includes('Hoàng Văn Hiếu'));
-                          const isAdmin = isHieu || u.role === 'admin';
+                          const isHieu = !!u.isSuperAdmin;
+                          const isAdmin = !!u.isAdmin || u.role === 'admin';
 
                           return (
                             <tr key={u.id} className="hover:bg-gray-50 transition-colors">
@@ -592,20 +592,29 @@ function App() {
     }
   };
 
-  // Fetch months
+  // Cửa hàng chuỗi CVS (tên bắt đầu bằng "CVS") dùng bộ CTKM riêng → danh sách tháng riêng
+  const isCvsStore = /^CVS\b/i.test(String(selectedStore || '').trim());
+
+  // Fetch months (tải lại khi chuyển giữa cửa hàng CVS và cửa hàng khác)
   useEffect(() => {
     const fetchMonths = async () => {
       try {
-        const response = await fetch('/api/months');
+        const url = isCvsStore ? '/api/months?store_name=' + encodeURIComponent(selectedStore) : '/api/months';
+        const response = await fetch(url);
         if (response.ok) {
           const data = await response.json();
           setMonths(data);
-          if (data.length > 0) setPromoMonth(data[0]);
+          setPromoMonth(prev => (data.includes(prev) ? prev : (data[0] || '')));
         }
       } catch (err) {
         console.error('Error fetching months:', err);
       }
     };
+    fetchMonths();
+  }, [isCvsStore]);
+
+  // Fetch stores
+  useEffect(() => {
     const fetchStores = async () => {
       try {
         const response = await fetch('/api/stores');
@@ -617,7 +626,6 @@ function App() {
         console.error('Error fetching stores:', err);
       }
     };
-    fetchMonths();
     fetchStores();
   }, []);
 
@@ -2443,10 +2451,14 @@ function App() {
                           onChange={e => setPromoMonth(e.target.value)}
                           className="w-full border border-gray-300 rounded p-2 text-sm focus:border-[#E0376F] outline-none"
                         >
+                          {months.length === 0 && <option value="">(Chưa có dữ liệu)</option>}
                           {months.map(m => (
                             <option key={m} value={m}>{m}</option>
                           ))}
                         </select>
+                        {isCvsStore && (
+                          <p className="mt-1 text-[11px] font-semibold text-[#E0376F]">Đang dùng CTKM riêng của chuỗi CVS</p>
+                        )}
                       </div>
 
                       <div className="mt-3">

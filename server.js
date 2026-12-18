@@ -6,11 +6,36 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const bwipjs = require('bwip-js');
+const { CREATE_SQL: CVS_CREATE_SQL } = require('./bot/sync-cvs-promotions');
 
 const app = express();
 const port = process.env.PORT || 4200;
 
-app.use(cors());
+// Bắt buộc có SESSION_SECRET thật (dài, ngẫu nhiên). Không có thì không khởi động,
+// tránh việc ai đọc repo cũng tự ký được cookie đăng nhập.
+const SESSION_SECRET = process.env.SESSION_SECRET;
+if (!SESSION_SECRET || SESSION_SECRET.length < 32 || SESSION_SECRET === 'sakuko_lark_session_key_2026') {
+  console.error('❌ Thiếu SESSION_SECRET (>= 32 ký tự, ngẫu nhiên) trong .env. Tạo bằng:');
+  console.error("   node -e \"console.log(require('crypto').randomBytes(48).toString('hex'))\"");
+  process.exit(1);
+}
+
+// Admin xác định theo open_id / email chính xác (KHÔNG theo tên hiển thị).
+// Có thể ghi đè bằng ADMIN_OPEN_IDS / ADMIN_EMAILS (phân tách bằng dấu phẩy).
+const splitList = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
+const ADMIN_OPEN_IDS = new Set(splitList(process.env.ADMIN_OPEN_IDS || 'ou_07ff157813f7a579760d5e076f2e0860'));
+const ADMIN_EMAILS = new Set(splitList(process.env.ADMIN_EMAILS || 'hieuhv2@sakukovietnam.com.vn').map(e => e.toLowerCase()));
+
+function isSuperAdmin(u) {
+  if (!u) return false;
+  return ADMIN_OPEN_IDS.has(u.open_id) || (!!u.email && ADMIN_EMAILS.has(String(u.email).toLowerCase()));
+}
+
+// Chạy sau reverse proxy (nginx/caddy) thì đặt TRUST_PROXY=1 để req.ip / req.secure đúng
+if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? true : (parseInt(process.env.TRUST_PROXY, 10) || 1));
+
+// Cùng origin nên không cần CORS. Chỉ bật khi khai báo CORS_ORIGIN rõ ràng.
+if (process.env.CORS_ORIGIN) app.use(cors({ origin: splitList(process.env.CORS_ORIGIN), credentials: true }));
 app.use((req, res, next) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
@@ -63,14 +88,15 @@ async function initAuthTables() {
       CREATE INDEX IF NOT EXISTS idx_access_logs_user_id ON user_access_logs(user_id);
       CREATE INDEX IF NOT EXISTS idx_access_logs_created_at ON user_access_logs(created_at DESC);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(32) DEFAULT 'user';
-
-      -- Đảm bảo Hoàng Văn Hiếu luôn luôn là Quản trị viên (Admin)
-      UPDATE users 
-      SET role = 'admin' 
-      WHERE open_id = 'ou_07ff157813f7a579760d5e076f2e0860' 
-         OR LOWER(email) = 'hieuhv2@sakukovietnam.com.vn' 
-         OR name ILIKE '%Hoàng Văn Hiếu%';
     `);
+    // Bảng CTKM riêng chuỗi CVS (dữ liệu do bot/sync-cvs-promotions.js nạp)
+    await pool.query(CVS_CREATE_SQL);
+    // Đảm bảo admin gốc (theo open_id/email trong cấu hình) luôn là Admin
+    await pool.query(
+      `UPDATE users SET role = 'admin'
+       WHERE open_id = ANY($1::text[]) OR LOWER(email) = ANY($2::text[])`,
+      [[...ADMIN_OPEN_IDS], [...ADMIN_EMAILS]]
+    );
   } catch (err) {
     console.error('Lỗi khởi tạo bảng auth:', err);
   }
@@ -78,8 +104,6 @@ async function initAuthTables() {
 initAuthTables();
 
 // Cơ chế phiên làm việc (Session Token signed HMAC)
-const SESSION_SECRET = process.env.SESSION_SECRET || 'sakuko_lark_session_key_2026';
-
 function createSessionToken(user) {
   const payload = JSON.stringify({
     id: user.id,
@@ -96,10 +120,12 @@ function verifySessionToken(token) {
   if (!token || typeof token !== 'string' || !token.includes('.')) return null;
   const [b64, hmac] = token.split('.');
   const expectedHmac = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
-  if (hmac !== expectedHmac) return null;
+  const a = Buffer.from(String(hmac || ''));
+  const b = Buffer.from(expectedHmac);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
     const payload = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
-    if (Date.now() > payload.exp) return null;
+    if (!payload || typeof payload.exp !== 'number' || Date.now() > payload.exp) return null;
     return payload;
   } catch (e) {
     return null;
@@ -110,8 +136,48 @@ function getCookie(req, name) {
   const cookieHeader = req.headers.cookie;
   if (!cookieHeader) return null;
   const match = cookieHeader.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
-  return match ? decodeURIComponent(match[1]) : null;
+  if (!match) return null;
+  try { return decodeURIComponent(match[1]); } catch (e) { return null; }
 }
+
+function cookieOpts(req, maxAge) {
+  return { httpOnly: true, maxAge, path: '/', sameSite: 'lax', secure: !!req.secure };
+}
+
+function clientIp(req) {
+  return String(req.ip || req.socket.remoteAddress || '');
+}
+
+// Middleware: bắt buộc đăng nhập cho các API dữ liệu
+function requireAuth(req, res, next) {
+  const session = verifySessionToken(getCookie(req, 'sakuko_session'));
+  if (!session) return res.status(401).json({ error: 'Chưa đăng nhập' });
+  req.session = session;
+  next();
+}
+
+// Middleware: bắt buộc Admin (đọc quyền từ DB, không tin payload cookie)
+async function requireAdmin(req, res, next) {
+  try {
+    const r = await pool.query('SELECT id, role, email, open_id FROM users WHERE id = $1', [req.session.id]);
+    const u = r.rows[0];
+    if (!u) return res.status(403).json({ error: 'Không tìm thấy tài khoản người dùng' });
+    if (isSuperAdmin(u) && u.role !== 'admin') {
+      await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [u.id]);
+      u.role = 'admin';
+    }
+    if (u.role !== 'admin') return res.status(403).json({ error: 'Chỉ dành cho Admin' });
+    req.adminUser = u;
+    next();
+  } catch (err) {
+    console.error('Lỗi kiểm tra quyền admin:', err);
+    res.status(500).json({ error: 'DB error' });
+  }
+}
+
+// Mọi API dữ liệu cần đăng nhập, trừ các endpoint đăng nhập/đăng xuất
+const PUBLIC_API = new Set(['/auth/lark/login', '/auth/lark/callback', '/auth/me', '/auth/logout']);
+app.use('/api', (req, res, next) => (PUBLIC_API.has(req.path) ? next() : requireAuth(req, res, next)));
 
 
 // Thư mục lưu trữ vĩnh viễn barcode trên ổ cứng máy chủ
@@ -129,28 +195,40 @@ const barcodeCache = new Map();
 
 // API tạo Barcode đa tầng (RAM Cache -> Disk Cache -> bwip-js Local Render)
 // Mặc định luôn là chuẩn Code 128 theo yêu cầu thực tế của cửa hàng và máy quét
+const BARCODE_TYPES = new Set(['code128', 'ean13', 'ean8', 'upca', 'upce', 'itf14', 'gs1-128', 'qrcode']);
+function intInRange(v, min, max, def) {
+  const n = parseInt(v, 10);
+  if (Number.isNaN(n)) return def;
+  return Math.min(max, Math.max(min, n));
+}
+
 app.get('/api/barcode', async (req, res) => {
   const text = req.query.text;
-  const scale = parseInt(req.query.scale) || 5;
-  const height = parseInt(req.query.height) || 10;
-  const textsize = parseInt(req.query.textsize) || 10;
-  const paddingwidth = req.query.paddingwidth !== undefined ? parseInt(req.query.paddingwidth) : 8;
-  const paddingheight = req.query.paddingheight !== undefined ? parseInt(req.query.paddingheight) : 2;
-  
-  if (!text) {
+  // Giới hạn tham số để không ai sinh được ảnh khổng lồ làm treo/đầy máy chủ
+  const scale = intInRange(req.query.scale, 1, 10, 5);
+  const height = intInRange(req.query.height, 1, 40, 10);
+  const textsize = intInRange(req.query.textsize, 0, 30, 10);
+  const paddingwidth = intInRange(req.query.paddingwidth, 0, 30, 8);
+  const paddingheight = intInRange(req.query.paddingheight, 0, 30, 2);
+
+  if (typeof text !== 'string' || !text.trim()) {
       return res.status(400).send('Missing text parameter');
   }
 
-  const cleanText = String(text).trim();
-  // Ưu tiên bcid do client chỉ định, mặc định luôn là code128
-  const bcid = req.query.bcid || 'code128';
+  const cleanText = text.trim();
+  if (cleanText.length > 64) {
+      return res.status(400).send('Barcode text too long');
+  }
+  // Ưu tiên bcid do client chỉ định (trong danh sách cho phép), mặc định là code128
+  const bcid = BARCODE_TYPES.has(req.query.bcid) ? req.query.bcid : 'code128';
 
   const cacheKey = `${cleanText}_${bcid}_${scale}_${height}_${textsize}_${paddingwidth}_${paddingheight}`;
-  const safeFileName = `${String(cleanText).replace(/[^a-zA-Z0-9_-]/g, '_')}_b${bcid}_s${scale}_h${height}_t${textsize}_pw${paddingwidth}_ph${paddingheight}.png`;
+  // Tên file theo hash để 2 mã khác nhau (vd "A B" và "A_B") không đè lên nhau
+  const safeFileName = crypto.createHash('sha256').update(cacheKey).digest('hex') + '.png';
   const filePath = path.join(barcodeCacheDir, safeFileName);
 
   res.set('Content-Type', 'image/png');
-  res.set('Cache-Control', 'public, max-age=31536000, immutable');
+  res.set('Cache-Control', 'private, max-age=31536000, immutable');
 
   // TẦNG 1: Kiểm tra RAM cache (tốc độ 0ms)
   if (barcodeCache.has(cacheKey)) {
@@ -252,9 +330,30 @@ app.get('/api/products', async (req, res) => {
   }
 });
 
-// Lấy danh sách tháng có khuyến mãi
+// Cửa hàng chuỗi CVS (tên bắt đầu bằng "CVS") dùng bảng CTKM riêng: cvs_promotions
+function isCvsStore(storeName) {
+  return /^CVS\b/i.test(String(storeName || '').trim());
+}
+
+const CVS_PROMO_SELECT = `
+  SELECT barcode, item_no, item_name, business_status, promo_type,
+         retail_price::float8 AS retail_price, promo_price::float8 AS promo_price,
+         discount_percent::float8 AS discount_percent, discount_amount::float8 AS discount_amount,
+         promo_content, note,
+         TO_CHAR(start_date, 'DD/MM/YYYY') AS start_date,
+         TO_CHAR(end_date, 'DD/MM/YYYY') AS end_date,
+         month_table, source_table_name
+  FROM cvs_promotions`;
+
+// Lấy danh sách tháng có khuyến mãi (?store_name=CVS... → tháng của CTKM CVS, mới nhất trước)
 app.get('/api/months', async (req, res) => {
   try {
+    if (isCvsStore(req.query.store_name)) {
+      const r = await pool.query(
+        'SELECT month_table, MAX(month_key) AS k FROM cvs_promotions GROUP BY month_table ORDER BY k DESC NULLS LAST, month_table DESC'
+      );
+      return res.json(r.rows.map(x => x.month_table));
+    }
     const result = await pool.query('SELECT DISTINCT month_table FROM promotions ORDER BY month_table');
     res.json(result.rows.map(r => r.month_table));
   } catch (err) {
@@ -278,6 +377,17 @@ app.get('/api/stores', async (req, res) => {
 app.get('/api/promotions', async (req, res) => {
   const { month, type, store_name, store_layer02 } = req.query;
   try {
+    // Chuỗi CVS: lấy từ bảng CTKM riêng (cùng định dạng trả về với bảng promotions chung)
+    if (isCvsStore(store_name)) {
+      const p = [];
+      let q = CVS_PROMO_SELECT + ' WHERE 1=1';
+      if (month) { p.push(month); q += ` AND month_table = $${p.length}`; }
+      if (type && type !== 'Tất cả') { p.push(`%${type}%`); q += ` AND promo_type ILIKE $${p.length}`; }
+      q += ' ORDER BY source_table_name, item_name';
+      const r = await pool.query(q, p);
+      return res.json(r.rows);
+    }
+
     let query = 'SELECT * FROM promotions WHERE 1=1';
     const params = [];
     
@@ -313,9 +423,7 @@ app.get('/api/promotions', async (req, res) => {
         OR scope ILIKE $${sNameLikeIdx}::text
       )`;
     }
-    
-    console.log('QUERY:', query);
-    console.log('PARAMS:', params);
+
     const result = await pool.query(query, params);
     res.json(result.rows);
   } catch (err) {
@@ -332,7 +440,9 @@ app.get('/api/promotions', async (req, res) => {
 app.get('/api/auth/lark/login', (req, res) => {
   const redirectUri = process.env.LARK_REDIRECT_URI || `${req.protocol}://${req.get('host')}/api/auth/lark/callback`;
   const state = crypto.randomBytes(16).toString('hex');
-  const authUrl = `https://open.larksuite.com/open-apis/authen/v1/authorize?app_id=${process.env.LARK_APP_ID}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}`;
+  // Lưu state vào cookie để đối chiếu ở callback (chống login CSRF)
+  res.cookie('lark_oauth_state', state, cookieOpts(req, 10 * 60 * 1000));
+  const authUrl = `https://open.larksuite.com/open-apis/authen/v1/authorize?app_id=${encodeURIComponent(process.env.LARK_APP_ID || '')}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}`;
   res.redirect(authUrl);
 });
 
@@ -340,9 +450,16 @@ app.get('/api/auth/lark/login', (req, res) => {
 app.get('/api/auth/lark/callback', async (req, res) => {
   const code = req.query.code;
   const error = req.query.error;
+  const expectedState = getCookie(req, 'lark_oauth_state');
+  res.clearCookie('lark_oauth_state', { path: '/' });
   if (error || !code) {
     console.error('Lark OAuth callback error:', error);
     return res.redirect('/?error=' + encodeURIComponent(error || 'missing_code'));
+  }
+  const gotState = String(req.query.state || '');
+  if (!expectedState || gotState.length !== expectedState.length ||
+      !crypto.timingSafeEqual(Buffer.from(gotState), Buffer.from(expectedState))) {
+    return res.redirect('/?error=invalid_state');
   }
 
   try {
@@ -391,13 +508,8 @@ app.get('/api/auth/lark/callback', async (req, res) => {
 
     // 4. Lưu hoặc cập nhật người dùng vào bảng users
     // QUY TẮC: Mọi người dùng đăng nhập Lark đều được sử dụng ngay (vai trò mặc định là Nhân viên)
-    // Riêng Hoàng Văn Hiếu luôn luôn là Quản trị viên (Admin)
-    const isHieu = 
-      (profile.email && profile.email.toLowerCase() === 'hieuhv2@sakukovietnam.com.vn') ||
-      profile.open_id === 'ou_07ff157813f7a579760d5e076f2e0860' ||
-      (profile.name && profile.name.trim() === 'Hoàng Văn Hiếu');
-
-    const defaultRole = isHieu ? 'admin' : 'user';
+    // Admin gốc xác định theo open_id/email trong cấu hình (ADMIN_OPEN_IDS / ADMIN_EMAILS)
+    const defaultRole = isSuperAdmin(profile) ? 'admin' : 'user';
 
     const upsertQuery = `
       INSERT INTO users (open_id, union_id, name, avatar_url, email, mobile, role, first_login_at, last_login_at, login_count)
@@ -427,27 +539,21 @@ app.get('/api/auth/lark/callback', async (req, res) => {
     const user = dbUserRes.rows[0];
 
     // 5. Ghi nhận log đăng nhập
-    const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
     const ua = req.headers['user-agent'] || '';
     await pool.query(
       `INSERT INTO user_access_logs (user_id, open_id, user_name, ip_address, user_agent, action, details)
        VALUES ($1, $2, $3, $4, $5, 'LOGIN', $6)`,
-      [user.id, user.open_id, user.name, String(ip), String(ua), JSON.stringify({ via: 'lark_oauth', role: user.role })]
+      [user.id, user.open_id, user.name, clientIp(req), String(ua), JSON.stringify({ via: 'lark_oauth', role: user.role })]
     );
 
     // 6. Cấp cookie phiên làm việc
     const token = createSessionToken(user);
-    res.cookie('sakuko_session', token, {
-      httpOnly: true,
-      maxAge: 30 * 24 * 60 * 60 * 1000,
-      path: '/',
-      sameSite: 'lax'
-    });
+    res.cookie('sakuko_session', token, cookieOpts(req, 30 * 24 * 60 * 60 * 1000));
 
     res.redirect('/');
   } catch (err) {
     console.error('Lỗi quy trình Lark OAuth:', err);
-    res.redirect('/?error=' + encodeURIComponent(err.message));
+    res.redirect('/?error=login_failed');
   }
 });
 
@@ -467,10 +573,7 @@ app.get('/api/auth/me', async (req, res) => {
       return res.json({ loggedIn: false });
     }
     const user = userRes.rows[0];
-    const isHieu = (user.email && user.email.toLowerCase() === 'hieuhv2@sakukovietnam.com.vn') ||
-                   user.open_id === 'ou_07ff157813f7a579760d5e076f2e0860' ||
-                   (user.name && user.name.trim() === 'Hoàng Văn Hiếu');
-    const isAdmin = isHieu || user.role === 'admin';
+    const isAdmin = isSuperAdmin(user) || user.role === 'admin';
 
     res.json({
       loggedIn: true,
@@ -497,22 +600,20 @@ app.post('/api/auth/logout', (req, res) => {
 // ==========================================
 
 // Ghi nhận một hành vi (ví dụ bấm in tem, xuất excel, xem trang...)
+const TRACKING_ACTIONS = new Set(['VISIT', 'PRINT_TEM', 'EXPORT_EXCEL']);
 app.post('/api/tracking/action', async (req, res) => {
-  const token = getCookie(req, 'sakuko_session');
-  const session = verifySessionToken(token);
-  const { action, details } = req.body;
-
-  const userId = session ? session.id : null;
-  const openId = session ? session.open_id : null;
-  const userName = session ? session.name : 'Chưa đăng nhập';
-  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
-  const ua = req.headers['user-agent'] || '';
+  const session = req.session; // đã qua requireAuth
+  const { action, details } = req.body || {};
+  const act = TRACKING_ACTIONS.has(action) ? action : 'VISIT';
+  const detailsJson = JSON.stringify(details && typeof details === 'object' ? details : {});
+  if (detailsJson.length > 4000) return res.status(400).json({ error: 'details quá lớn' });
+  const ua = String(req.headers['user-agent'] || '').slice(0, 500);
 
   try {
     await pool.query(
       `INSERT INTO user_access_logs (user_id, open_id, user_name, ip_address, user_agent, action, details)
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [userId, openId, userName, String(ip), String(ua), action || 'VISIT', JSON.stringify(details || {})]
+      [session.id, session.open_id, session.name, clientIp(req), ua, act, detailsJson]
     );
     res.json({ success: true });
   } catch (err) {
@@ -522,32 +623,11 @@ app.post('/api/tracking/action', async (req, res) => {
 });
 
 // Thống kê tổng hợp lượt truy cập & danh sách hoạt động (Chỉ Admin + Lọc theo ngày)
-app.get('/api/tracking/stats', async (req, res) => {
-  const token = getCookie(req, 'sakuko_session');
-  const session = verifySessionToken(token);
-  if (!session) {
-    return res.status(401).json({ error: 'Chưa đăng nhập' });
-  }
-
-  // Kiểm tra quyền Admin
-  const adminCheck = await pool.query('SELECT role, email, open_id, name FROM users WHERE id = $1', [session.id]);
-  if (adminCheck.rows.length === 0) {
-    return res.status(403).json({ error: 'Không tìm thấy tài khoản người dùng' });
-  }
-  const adminUser = adminCheck.rows[0];
-  const isHieu = (adminUser.email && adminUser.email.toLowerCase() === 'hieuhv2@sakukovietnam.com.vn') ||
-                 adminUser.open_id === 'ou_07ff157813f7a579760d5e076f2e0860' ||
-                 (adminUser.name && adminUser.name.trim().includes('Hoàng Văn Hiếu'));
-  
-  if (!isHieu && adminUser.role !== 'admin') {
-    return res.status(403).json({ error: 'Bạn không có quyền xem thống kê (chỉ dành cho Admin)' });
-  }
-  if (isHieu && adminUser.role !== 'admin') {
-    await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [adminUser.id]);
-  }
-
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+app.get('/api/tracking/stats', requireAdmin, async (req, res) => {
   // Bộ lọc theo ngày (startDate, endDate: YYYY-MM-DD)
-  const { startDate, endDate } = req.query;
+  const startDate = DATE_RE.test(req.query.startDate || '') ? req.query.startDate : null;
+  const endDate = DATE_RE.test(req.query.endDate || '') ? req.query.endDate : null;
   let dateFilterLogs = '';
   let dateFilterPrints = '';
   let dateFilterLogins = '';
@@ -607,7 +687,10 @@ app.get('/api/tracking/stats', async (req, res) => {
         totalLogins: parseInt(totalLoginsRes.rows[0].count, 10),
         totalPrints: parseInt(totalPrintsRes.rows[0].count, 10)
       },
-      users: usersRes.rows,
+      users: usersRes.rows.map(u => {
+        const superAdmin = isSuperAdmin(u);
+        return { ...u, isSuperAdmin: superAdmin, isAdmin: superAdmin || u.role === 'admin' };
+      }),
       recentLogs: logsRes.rows
     });
   } catch (err) {
@@ -617,31 +700,26 @@ app.get('/api/tracking/stats', async (req, res) => {
 });
 
 // Endpoint cho phép Admin phân quyền: thăng cấp Admin hoặc chuyển về Nhân viên
-app.post('/api/tracking/set-role', async (req, res) => {
-  const token = getCookie(req, 'sakuko_session');
-  const session = verifySessionToken(token);
-  if (!session) return res.status(401).json({ error: 'Chưa đăng nhập' });
-
-  const adminCheck = await pool.query('SELECT role FROM users WHERE id = $1', [session.id]);
-  if (adminCheck.rows.length === 0 || adminCheck.rows[0].role !== 'admin') {
-    return res.status(403).json({ error: 'Chỉ Admin mới có quyền phân quyền người dùng' });
+app.post('/api/tracking/set-role', requireAdmin, async (req, res) => {
+  const { newRole } = req.body || {};
+  const targetUserId = parseInt((req.body || {}).targetUserId, 10);
+  if (!Number.isInteger(targetUserId)) {
+    return res.status(400).json({ error: 'Người dùng không hợp lệ' });
   }
-
-  const { targetUserId, newRole } = req.body;
   if (!['admin', 'user'].includes(newRole)) {
     return res.status(400).json({ error: 'Quyền không hợp lệ' });
   }
 
-  // Không cho phép hạ quyền Admin Hoàng Văn Hiếu
-  const targetCheck = await pool.query('SELECT open_id, email, name FROM users WHERE id = $1', [targetUserId]);
-  if (targetCheck.rows.length > 0) {
-    const t = targetCheck.rows[0];
-    if (t.open_id === 'ou_07ff157813f7a579760d5e076f2e0860' || (t.email && t.email.toLowerCase() === 'hieuhv2@sakukovietnam.com.vn')) {
-      return res.status(400).json({ error: 'Không thể hạ quyền Admin của Hoàng Văn Hiếu' });
-    }
-  }
-
   try {
+    // Không cho phép hạ quyền Admin gốc
+    const targetCheck = await pool.query('SELECT open_id, email FROM users WHERE id = $1', [targetUserId]);
+    if (targetCheck.rows.length === 0) {
+      return res.status(404).json({ error: 'Không tìm thấy người dùng' });
+    }
+    if (isSuperAdmin(targetCheck.rows[0]) && newRole !== 'admin') {
+      return res.status(400).json({ error: 'Không thể hạ quyền Admin gốc' });
+    }
+
     await pool.query('UPDATE users SET role = $1 WHERE id = $2', [newRole, targetUserId]);
     res.json({ success: true });
   } catch (err) {
@@ -650,6 +728,52 @@ app.post('/api/tracking/set-role', async (req, res) => {
   }
 });
 
+// ==========================================
+// 3. ĐỒNG BỘ CTKM CVS HẰNG NGÀY
+// ==========================================
+// Đặt CVS_SYNC_DAILY_AT=HH:MM (giờ Việt Nam) trong .env để server tự chạy bot/sync-cvs-promotions.js
+// mỗi ngày. Bảng tháng mới trên Lark (vd "1.2027 CTKM CVS") sẽ tự được thêm vào ở lần chạy kế tiếp.
+const { execFile } = require('child_process');
+let cvsSyncRunning = false;
+
+function runCvsSync() {
+  if (cvsSyncRunning) return;
+  cvsSyncRunning = true;
+  console.log(`[sync-cvs] Bắt đầu đồng bộ CTKM CVS lúc ${new Date().toISOString()}`);
+  execFile(process.execPath, [path.join(__dirname, 'bot', 'sync-cvs-promotions.js')],
+    { cwd: __dirname, timeout: 10 * 60 * 1000, maxBuffer: 10 * 1024 * 1024 },
+    (err, stdout, stderr) => {
+      cvsSyncRunning = false;
+      if (stdout) console.log('[sync-cvs] ' + stdout.trim().replace(/\n/g, '\n[sync-cvs] '));
+      if (err) console.error('[sync-cvs] Lỗi:', (stderr || err.message).trim());
+    });
+}
+
+// Số mili-giây tới lần HH:MM (giờ VN, UTC+7) kế tiếp
+function msUntilVnTime(hh, mm) {
+  const VN = 7 * 60 * 60 * 1000;
+  const nowVn = new Date(Date.now() + VN);
+  const next = new Date(Date.UTC(nowVn.getUTCFullYear(), nowVn.getUTCMonth(), nowVn.getUTCDate(), hh, mm));
+  if (next <= nowVn) next.setUTCDate(next.getUTCDate() + 1);
+  return next - nowVn;
+}
+
+function scheduleDailyCvsSync() {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(process.env.CVS_SYNC_DAILY_AT || '').trim());
+  if (!m || +m[1] > 23 || +m[2] > 59) {
+    if (process.env.CVS_SYNC_DAILY_AT) console.warn('[sync-cvs] CVS_SYNC_DAILY_AT không hợp lệ (cần HH:MM), bỏ qua lịch.');
+    return;
+  }
+  const hh = +m[1], mm = +m[2];
+  const planNext = () => {
+    const wait = msUntilVnTime(hh, mm);
+    console.log(`[sync-cvs] Lần đồng bộ CVS kế tiếp sau ${Math.round(wait / 60000)} phút (${m[0]} giờ VN).`);
+    setTimeout(() => { runCvsSync(); planNext(); }, wait);
+  };
+  planNext();
+}
+
 app.listen(port, () => {
   console.log(`Server chạy tại http://localhost:${port}`);
+  scheduleDailyCvsSync();
 });
