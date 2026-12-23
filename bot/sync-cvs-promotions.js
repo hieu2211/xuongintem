@@ -23,6 +23,8 @@
 // Hằng ngày: đặt CVS_SYNC_DAILY_AT=06:00 trong .env, server.js tự chạy lệnh này mỗi ngày.
 
 const { Client } = require('pg');
+const { fetchLark } = require('./lark-fetch');
+const { baoKetQua } = require('./nhat-ky');
 require('dotenv').config({ path: __dirname + '/../.env' });
 
 const LARK_API = 'https://open.larksuite.com/open-apis';
@@ -164,7 +166,7 @@ function selectCvsTables(allTables, overrideIds) {
 // ---------- Lark API ----------
 
 async function getTenantAccessToken(appId, appSecret) {
-  const res = await fetch(`${LARK_API}/auth/v3/tenant_access_token/internal`, {
+  const res = await fetchLark(`${LARK_API}/auth/v3/tenant_access_token/internal`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json; charset=utf-8' },
     body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
@@ -175,7 +177,7 @@ async function getTenantAccessToken(appId, appSecret) {
 }
 
 async function larkGet(token, path) {
-  const res = await fetch(`${LARK_API}${path}`, { headers: { Authorization: 'Bearer ' + token } });
+  const res = await fetchLark(`${LARK_API}${path}`, { headers: { Authorization: 'Bearer ' + token } });
   const data = await res.json();
   if (data.code !== 0) throw new Error(`Lỗi Lark ${path}: ${data.msg} (code ${data.code})`);
   return data.data;
@@ -314,6 +316,7 @@ async function main() {
     await writeCvsPromotions(client, rows, months);
     const all = await client.query('SELECT month_table, COUNT(*)::int AS n FROM cvs_promotions GROUP BY month_table, month_key ORDER BY month_key');
     console.log(`✅ Đồng bộ CVS xong: ${rows.length} dòng từ ${tables.length} bảng (${months.join(', ')}).`);
+    baoKetQua(rows.length, months.map(m => ({ ten: m, so: rows.filter(r => r.month_table === m).length })));
     console.log('   Dữ liệu CVS trong DB:', all.rows.map(r => `${r.month_table}: ${r.n}`).join(' | '));
   } finally {
     await client.end();

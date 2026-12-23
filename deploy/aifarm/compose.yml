@@ -1,0 +1,45 @@
+# Xưởng tem. File này do root giữ ở /opt/xuongtem; điều khiển bằng lệnh "xuongtem".
+name: xuongtem
+
+x-app: &app
+  image: xuongtem:local
+  init: true
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  env_file: [{ path: /opt/xuongtem/app.env, format: raw }]
+  environment: { NODE_ENV: production, TZ: Asia/Ho_Chi_Minh, PORT: "4200", DB_HOST: db, DB_PORT: "5432", DB_USER: postgres, DB_NAME: sakuko_tem, CVS_SYNC_DAILY_AT: "" }
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "5" } }
+  mem_limit: 1g
+  depends_on: { db: { condition: service_healthy } }
+
+services:
+  db:
+    image: postgres:15-bookworm
+    restart: unless-stopped
+    command: ["postgres", "-c", "timezone=Asia/Ho_Chi_Minh"]
+    env_file: [{ path: /opt/xuongtem/db.env, format: raw }]
+    environment: { POSTGRES_USER: postgres, POSTGRES_DB: sakuko_tem, TZ: Asia/Ho_Chi_Minh }
+    volumes: ["db:/var/lib/postgresql/data"]
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+    mem_limit: 1g
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "sakuko_tem"], interval: 5s, timeout: 5s, retries: 20 }
+
+  web:
+    <<: *app
+    build: { context: /home/sakuko/duanweb/xuongtem, dockerfile: /opt/xuongtem/Dockerfile }
+    ports: ["10.0.2.196:4200:4200"]
+    volumes: ["barcode:/app/cache_barcodes"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4200/').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 15s
+
+  # Đồng bộ Lark hằng ngày. Đổi giờ: sửa DONG_BO_LUC trong /opt/xuongtem/app.env rồi chạy "xuongtem start"
+  lich:
+    <<: *app
+    command: ["node", "bot/dong-bo-hang-ngay.js"]
+
+volumes: { db: {}, barcode: {} }

@@ -470,11 +470,205 @@ const StatsModal = ({ isOpen, onClose }) => {
   );
 };
 
+// ===== Nhật ký đồng bộ Lark hằng ngày (chỉ Admin) =====
+const TEN_LENH_SYNC = {
+  'sync-lark-db.js': 'Hàng hoá',
+  'sync-stores.js': 'Cửa hàng',
+  'sync-promotions.js': 'CTKM chung',
+  'sync-cvs-promotions.js': 'CTKM CVS'
+};
+const TRANG_THAI_SYNC = {
+  xong: ['Đã xong', 'bg-emerald-100 text-emerald-800'],
+  loi: ['Lỗi', 'bg-red-100 text-red-800'],
+  dang_chay: ['Đang chạy', 'bg-blue-100 text-blue-800'],
+  cho: ['Đang chờ', 'bg-gray-100 text-gray-700'],
+  chua_toi_gio: ['Chưa tới giờ', 'bg-gray-100 text-gray-700'],
+  chua_chay: ['Chưa đồng bộ', 'bg-red-100 text-red-800']
+};
+const gioVN = (t, full) => t ? new Date(t).toLocaleString('vi-VN', {
+  timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', ...(full ? { day: '2-digit', month: '2-digit', year: 'numeric' } : {})
+}) : '';
+const soVN = n => Number(n || 0).toLocaleString('vi-VN');
+const thoiLuong = (a, b) => {
+  if (!a || !b) return '';
+  const s = Math.max(0, Math.round((new Date(b) - new Date(a)) / 1000));
+  return s < 60 ? `${s} giây` : `${Math.floor(s / 60)} phút ${s % 60} giây`;
+};
+
+// Trạng thái hôm nay của từng luồng: lấy lần chạy mới nhất trong ngày
+const tomTatHomNay = (d) => {
+  const [h, m] = String(d.gioChay || '00:00').split(':').map(Number);
+  const vn = new Date(Date.now() + 7 * 3600000);
+  const quaGio = vn.getUTCHours() * 60 + vn.getUTCMinutes() >= h * 60 + m + 5;
+  return Object.keys(TEN_LENH_SYNC).map(lenh =>
+    d.logs.find(l => l.lenh === lenh && l.ngay === d.homNay) || { lenh, trang_thai: quaGio ? 'chua_chay' : 'chua_toi_gio' });
+};
+const mauChamSync = (d) => {
+  if (!d) return 'bg-gray-300';
+  const tt = tomTatHomNay(d).map(l => l.trang_thai);
+  if (tt.some(t => t === 'loi' || t === 'chua_chay')) return 'bg-red-500';
+  return tt.every(t => t === 'xong') ? 'bg-emerald-500' : 'bg-amber-400';
+};
+
+const NhanSync = ({ tt }) => {
+  const [chu, mau] = TRANG_THAI_SYNC[tt] || [tt, 'bg-gray-100 text-gray-700'];
+  return <span className={`px-2 py-0.5 rounded-full font-bold text-[11px] whitespace-nowrap ${mau}`}>{chu}</span>;
+};
+
+const SyncModal = ({ isOpen, onClose, onData }) => {
+  const ngayLui = n => new Date(Date.now() + 7 * 3600000 - n * 86400000).toISOString().slice(0, 10);
+  const [data, setData] = useState(null);
+  const [homNay, setHomNay] = useState(null);
+  const [errorMsg, setErrorMsg] = useState(null);
+  const [from, setFrom] = useState(() => ngayLui(30));
+  const [to, setTo] = useState(() => ngayLui(0));
+  const [chiLoi, setChiLoi] = useState(false);
+  const [moLog, setMoLog] = useState(null); // { id, log }
+
+  const tai = async (conDung = () => true) => {
+    const goi = async (f, t) => {
+      const r = await fetch('/api/sync/logs?' + new URLSearchParams({ from: f, to: t }));
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `Lỗi tải dữ liệu (${r.status})`);
+      return j;
+    };
+    try {
+      // Phần "Hôm nay" không phụ thuộc bộ lọc ngày của bảng lịch sử
+      const [ls, hn] = await Promise.all([goi(from, to), goi(ngayLui(0), ngayLui(0))]);
+      if (!conDung()) return;
+      setData(ls); setHomNay(hn); setErrorMsg(null); onData(hn);
+    } catch (e) {
+      if (conDung()) setErrorMsg(e.message);
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let con = true;
+    tai(() => con);
+    const t = setInterval(() => tai(() => con), 15000);
+    return () => { con = false; clearInterval(t); };
+  }, [isOpen, from, to]);
+
+  const xemLog = async (id) => {
+    if (moLog && moLog.id === id) return setMoLog(null);
+    setMoLog({ id, log: 'Đang tải...' });
+    try {
+      const r = await fetch('/api/sync/logs/' + id);
+      const j = await r.json();
+      setMoLog({ id, log: r.ok ? (j.log || 'Chưa có log.') : j.error });
+    } catch (e) {
+      setMoLog({ id, log: 'Không tải được log: ' + e.message });
+    }
+  };
+
+  if (!isOpen) return null;
+  const dong = data ? data.logs.filter(l => !chiLoi || l.trang_thai === 'loi') : [];
+  const chiTiet = l => (l.ket_qua || []).map(k => `${k.ten}: ${soVN(k.so)}`).join(' · ');
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 print:hidden">
+      <div role="dialog" aria-label="Đồng bộ dữ liệu Lark" className="bg-white rounded-2xl shadow-2xl max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden">
+        <div className="p-4 border-b border-gray-200 flex justify-between items-center bg-gray-50 shrink-0">
+          <div>
+            <h2 className="text-base font-bold text-[#10285B]">Đồng bộ dữ liệu Lark</h2>
+            <p className="text-xs text-gray-600">{homNay && homNay.gioChay ? `Tự chạy lúc ${homNay.gioChay} mỗi ngày (giờ Việt Nam)` : 'Nhật ký các lượt đồng bộ'}</p>
+          </div>
+          <button onClick={onClose} aria-label="Đóng" className="p-1.5 text-gray-500 hover:text-gray-800 rounded-lg hover:bg-gray-100">
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto flex-1 space-y-5">
+          {errorMsg && <div className="bg-red-50 text-red-700 text-sm rounded-lg p-3">{errorMsg}</div>}
+          {!data && !errorMsg && <div className="py-16 text-center text-gray-500 text-sm">Đang tải...</div>}
+          {homNay && (
+            <div>
+              <h3 className="text-sm font-bold text-gray-800 mb-2">Hôm nay, {homNay.homNay.split('-').reverse().join('/')}</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {tomTatHomNay(homNay).map(l => (
+                  <div key={l.lenh} className="border border-gray-200 rounded-xl p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-bold text-gray-800">{TEN_LENH_SYNC[l.lenh]}</span>
+                      <NhanSync tt={l.trang_thai} />
+                    </div>
+                    {l.so_dong != null && <div className="text-xl font-black text-[#10285B] mt-2">{soVN(l.so_dong)} <span className="text-xs font-medium text-gray-600">dòng</span></div>}
+                    <div className="text-xs text-gray-600 mt-1">
+                      {l.ket_thuc ? `${l.trang_thai === "loi" ? "Dừng" : "Xong"} lúc ${gioVN(l.ket_thuc)}` : l.bat_dau ? `Bắt đầu lúc ${gioVN(l.bat_dau)}` : l.trang_thai === 'chua_toi_gio' ? `Sẽ chạy lúc ${homNay.gioChay || ''}` : ''}
+                    </div>
+                    {l.trang_thai === 'loi' && <div className="text-xs text-red-700 mt-1 break-words">Dữ liệu cũ vẫn dùng được. {l.loi}</div>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {data && (
+            <div>
+              <div className="flex flex-wrap items-center gap-3 mb-2 text-xs text-gray-700">
+                <h3 className="text-sm font-bold text-gray-800 mr-auto">Lịch sử đồng bộ</h3>
+                <label className="flex items-center gap-1">Từ <input type="date" value={from} onChange={e => setFrom(e.target.value)} className="border border-gray-300 rounded px-2 py-1" /></label>
+                <label className="flex items-center gap-1">Đến <input type="date" value={to} onChange={e => setTo(e.target.value)} className="border border-gray-300 rounded px-2 py-1" /></label>
+                <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={chiLoi} onChange={e => setChiLoi(e.target.checked)} /> Chỉ xem lỗi</label>
+              </div>
+              <div className="border border-gray-200 rounded-xl overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-gray-50 text-gray-600">
+                    <tr>{['Thời gian', 'Dữ liệu', 'Kết quả', 'Đã đồng bộ', 'Mất', 'Cách chạy', ''].map((h, i) => <th key={i} className="py-2 px-3 font-bold whitespace-nowrap">{h}</th>)}</tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {dong.length === 0 && <tr><td colSpan="7" className="py-8 text-center text-gray-500">{chiLoi ? 'Không có lỗi nào trong khoảng ngày này.' : 'Chưa có lượt đồng bộ nào trong khoảng ngày này.'}</td></tr>}
+                    {dong.map(l => (
+                      <React.Fragment key={l.id}>
+                        <tr className="align-top">
+                          <td className="py-2 px-3 whitespace-nowrap text-gray-700">{gioVN(l.bat_dau || l.tao_luc, true)}</td>
+                          <td className="py-2 px-3 whitespace-nowrap font-bold text-gray-800">{TEN_LENH_SYNC[l.lenh] || l.lenh}</td>
+                          <td className="py-2 px-3"><NhanSync tt={l.trang_thai} />{l.so_lan > 1 && <div className="text-gray-500 mt-1 whitespace-nowrap">chạy {l.so_lan} lần</div>}</td>
+                          <td className="py-2 px-3 text-gray-700">
+                            {l.so_dong != null && <div className="font-bold">{soVN(l.so_dong)} dòng</div>}
+                            {chiTiet(l) && <div className="text-gray-600">{chiTiet(l)}</div>}
+                            {l.loi && l.trang_thai !== 'xong' && <div className="text-red-700 break-words">{l.loi}</div>}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap text-gray-600">{thoiLuong(l.bat_dau, l.ket_thuc)}</td>
+                          <td className="py-2 px-3 whitespace-nowrap text-gray-600">{l.nguon === 'lich' ? 'Tự động' : 'Chạy tay'}</td>
+                          <td className="py-2 px-3 text-right"><button onClick={() => xemLog(l.id)} className="text-blue-700 hover:underline font-bold whitespace-nowrap">{moLog && moLog.id === l.id ? 'Ẩn log' : 'Xem log'}</button></td>
+                        </tr>
+                        {moLog && moLog.id === l.id && (
+                          <tr><td colSpan="7" className="p-3 bg-gray-50"><pre className="text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-72 overflow-y-auto text-gray-800">{moLog.log}</pre></td></tr>
+                        )}
+                      </React.Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 function App() {
   // Lark Auth & Tracking State
   const [currentUser, setCurrentUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [showStatsModal, setShowStatsModal] = useState(false);
+  const [showSyncModal, setShowSyncModal] = useState(false);
+  const [syncHomNay, setSyncHomNay] = useState(null);
+
+  // Admin: đọc trạng thái đồng bộ hôm nay cho chấm màu trên nút "Đồng bộ", 5 phút một lần
+  const laAdmin = !!(currentUser && currentUser.isAdmin);
+  useEffect(() => {
+    if (!laAdmin) return;
+    const tai = () => {
+      const d = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+      fetch(`/api/sync/logs?from=${d}&to=${d}`).then(r => (r.ok ? r.json() : null)).then(setSyncHomNay).catch(() => setSyncHomNay(null));
+    };
+    tai();
+    const t = setInterval(tai, 300000);
+    return () => clearInterval(t);
+  }, [laAdmin]);
 
   const checkAuth = async () => {
     try {
@@ -2838,6 +3032,16 @@ function App() {
                             <span className="hidden sm:inline">Thống kê</span>
                           </button>
                         )}
+                        {currentUser.isAdmin && (
+                          <button
+                            onClick={() => setShowSyncModal(true)}
+                            title="Xem hôm nay đã đồng bộ dữ liệu Lark chưa (Chỉ Admin)"
+                            className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-1.5 px-2.5 rounded-lg flex items-center gap-1.5 transition-colors text-xs border border-slate-200"
+                          >
+                            <span className={`w-2.5 h-2.5 rounded-full ${mauChamSync(syncHomNay)}`}></span>
+                            <span>Đồng bộ</span>
+                          </button>
+                        )}
 
                         <div className="flex items-center gap-1.5">
                           <img
@@ -3260,6 +3464,7 @@ function App() {
 
         {/* Modal Thống kê Tracking */}
         <StatsModal isOpen={showStatsModal} onClose={() => setShowStatsModal(false)} />
+        <SyncModal isOpen={showSyncModal} onClose={() => setShowSyncModal(false)} onData={setSyncHomNay} />
     </div>
   );
 }
