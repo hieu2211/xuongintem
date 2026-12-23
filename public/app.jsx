@@ -470,11 +470,284 @@ const StatsModal = ({ isOpen, onClose }) => {
   );
 };
 
+// ===== Nhật ký đồng bộ Lark hằng ngày (chỉ Admin) =====
+const TEN_LENH_SYNC = {
+  'sync-lark-db.js': 'Hàng hoá',
+  'sync-stores.js': 'Cửa hàng',
+  'sync-promotions.js': 'CTKM chung',
+  'sync-cvs-promotions.js': 'CTKM CVS'
+};
+const TRANG_THAI_SYNC = {
+  xong: ['Đã xong', 'bg-emerald-100 text-emerald-800'],
+  loi: ['Lỗi', 'bg-red-100 text-red-800'],
+  dang_chay: ['Đang chạy', 'bg-blue-100 text-blue-800'],
+  cho: ['Đang chờ', 'bg-gray-100 text-gray-700'],
+  chua_toi_gio: ['Chưa tới giờ', 'bg-gray-100 text-gray-700'],
+  chua_chay: ['Chưa đồng bộ', 'bg-red-100 text-red-800']
+};
+const gioVN = (t, full) => t ? new Date(t).toLocaleString('vi-VN', {
+  timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', ...(full ? { day: '2-digit', month: '2-digit', year: 'numeric' } : {})
+}) : '';
+const soVN = n => Number(n || 0).toLocaleString('vi-VN');
+const thoiLuong = (a, b) => {
+  if (!a || !b) return '';
+  const s = Math.max(0, Math.round((new Date(b) - new Date(a)) / 1000));
+  return s < 60 ? `${s} giây` : `${Math.floor(s / 60)} phút ${s % 60} giây`;
+};
+
+// Trạng thái hôm nay của từng luồng: lấy lần chạy mới nhất trong ngày
+const tomTatHomNay = (d) => {
+  const [h, m] = String(d.gioChay || '00:00').split(':').map(Number);
+  const vn = new Date(Date.now() + 7 * 3600000);
+  const quaGio = vn.getUTCHours() * 60 + vn.getUTCMinutes() >= h * 60 + m + 5;
+  return Object.keys(TEN_LENH_SYNC).map(lenh =>
+    d.logs.find(l => l.lenh === lenh && l.ngay === d.homNay) || { lenh, trang_thai: quaGio ? 'chua_chay' : 'chua_toi_gio' });
+};
+const mauChamSync = (d) => {
+  if (!d) return 'bg-gray-300';
+  const tt = tomTatHomNay(d).map(l => l.trang_thai);
+  if (tt.some(t => t === 'loi' || t === 'chua_chay')) return 'bg-red-500';
+  return tt.every(t => t === 'xong') ? 'bg-emerald-500' : 'bg-amber-400';
+};
+
+const NhanSync = ({ tt }) => {
+  const [chu, mau] = TRANG_THAI_SYNC[tt] || [tt, 'bg-gray-100 text-gray-700'];
+  return <span className={`px-2 py-0.5 rounded-full font-bold text-[11px] whitespace-nowrap ${mau}`}>{chu}</span>;
+};
+
+const SyncModal = ({ isOpen, onClose, onData }) => {
+  const ngayLui = n => new Date(Date.now() + 7 * 3600000 - n * 86400000).toISOString().slice(0, 10);
+  const [data, setData] = useState(null);
+  const [homNay, setHomNay] = useState(null);
+  const [errorMsg, setErrorMsg] = useState(null);
+  const [from, setFrom] = useState(() => ngayLui(30));
+  const [to, setTo] = useState(() => ngayLui(0));
+  const [chiLoi, setChiLoi] = useState(false);
+  const [moLog, setMoLog] = useState(null); // { id, log }
+  const [vuaBam, setVuaBam] = useState(false); // vừa bấm chạy, chờ lượt mới hiện ra
+
+  const tai = async (conDung = () => true) => {
+    const goi = async (f, t) => {
+      const r = await fetch('/api/sync/logs?' + new URLSearchParams({ from: f, to: t }));
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `Lỗi tải dữ liệu (${r.status})`);
+      return j;
+    };
+    try {
+      // Phần "Hôm nay" không phụ thuộc bộ lọc ngày của bảng lịch sử
+      const [ls, hn] = await Promise.all([goi(from, to), goi(ngayLui(0), ngayLui(0))]);
+      if (!conDung()) return;
+      setData(ls); setHomNay(hn); setErrorMsg(null); onData(hn);
+    } catch (e) {
+      if (conDung()) setErrorMsg(e.message);
+    }
+  };
+
+  const dangChay = !!(homNay && homNay.dangChay);
+  const khoaNut = dangChay || vuaBam;
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let con = true;
+    tai(() => con);
+    const t = setInterval(() => tai(() => con), dangChay ? 3000 : 15000);
+    return () => { con = false; clearInterval(t); };
+  }, [isOpen, from, to, dangChay]);
+
+  const chaySync = async (lenh) => {
+    setVuaBam(true);
+    try {
+      const r = await fetch('/api/sync/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(lenh ? { lenh } : {}) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `Không chạy được đồng bộ (${r.status})`);
+      await new Promise(x => setTimeout(x, 2000)); // chờ lượt mới ghi dòng nhật ký đầu tiên
+      await tai();
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setVuaBam(false);
+    }
+  };
+
+  const xemLog = async (id) => {
+    if (moLog && moLog.id === id) return setMoLog(null);
+    setMoLog({ id, log: 'Đang tải...' });
+    try {
+      const r = await fetch('/api/sync/logs/' + id);
+      const j = await r.json();
+      setMoLog({ id, log: r.ok ? (j.log || 'Chưa có log.') : j.error });
+    } catch (e) {
+      setMoLog({ id, log: 'Không tải được log: ' + e.message });
+    }
+  };
+
+  if (!isOpen) return null;
+  const dong = data ? data.logs.filter(l => !chiLoi || l.trang_thai === 'loi') : [];
+  const chiTiet = l => (l.ket_qua || []).map(k => `${k.ten}: ${soVN(k.so)}`).join(' · ');
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 print:hidden">
+      <div role="dialog" aria-label="Đồng bộ dữ liệu Lark" className="bg-white rounded-2xl shadow-2xl max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden">
+        <div className="p-4 border-b border-gray-200 flex justify-between items-center bg-gray-50 shrink-0">
+          <div>
+            <h2 className="text-base font-bold text-[#10285B]">Đồng bộ dữ liệu Lark</h2>
+            <p className="text-xs text-gray-600">{homNay && homNay.gioChay ? `Tự chạy lúc ${homNay.gioChay} mỗi ngày (giờ Việt Nam)` : 'Nhật ký các lượt đồng bộ'}</p>
+          </div>
+          <button onClick={onClose} aria-label="Đóng" className="p-1.5 text-gray-500 hover:text-gray-800 rounded-lg hover:bg-gray-100">
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto flex-1 space-y-5">
+          {errorMsg && <div className="bg-red-50 text-red-700 text-sm rounded-lg p-3">{errorMsg}</div>}
+          {!data && !errorMsg && <div className="py-16 text-center text-gray-500 text-sm">Đang tải...</div>}
+          {homNay && (
+            <div>
+              <div className="flex items-center justify-between gap-3 mb-2">
+                <h3 className="text-sm font-bold text-gray-800">Hôm nay, {homNay.homNay.split('-').reverse().join('/')}</h3>
+                <button onClick={() => chaySync()} disabled={khoaNut} className="bg-[#10285B] hover:bg-blue-900 disabled:bg-gray-300 disabled:text-gray-600 disabled:cursor-not-allowed text-white text-xs font-bold py-2 px-3 rounded-lg transition-colors">
+                  {khoaNut ? 'Đang đồng bộ...' : 'Đồng bộ tất cả'}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {tomTatHomNay(homNay).map(l => (
+                  <div key={l.lenh} className="border border-gray-200 rounded-xl p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-bold text-gray-800">{TEN_LENH_SYNC[l.lenh]}</span>
+                      <NhanSync tt={l.trang_thai} />
+                    </div>
+                    {l.so_dong != null && <div className="text-xl font-black text-[#10285B] mt-2">{soVN(l.so_dong)} <span className="text-xs font-medium text-gray-600">dòng</span></div>}
+                    <div className="text-xs text-gray-600 mt-1">
+                      {l.ket_thuc ? `${l.trang_thai === "loi" ? "Dừng" : "Xong"} lúc ${gioVN(l.ket_thuc)}` : l.bat_dau ? `Bắt đầu lúc ${gioVN(l.bat_dau)}` : l.trang_thai === 'chua_toi_gio' ? `Sẽ chạy lúc ${homNay.gioChay || ''}` : ''}
+                    </div>
+                    {l.trang_thai === 'loi' && <div className="text-xs text-red-700 mt-1 break-words">Dữ liệu cũ vẫn dùng được. {l.loi}</div>}
+                    <button onClick={() => chaySync(l.lenh)} disabled={khoaNut} aria-label={`Đồng bộ ${TEN_LENH_SYNC[l.lenh]}`} className="mt-2 text-xs font-bold text-blue-700 hover:underline disabled:text-gray-500 disabled:no-underline disabled:cursor-not-allowed">Đồng bộ ngay</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {data && (
+            <div>
+              <div className="flex flex-wrap items-center gap-3 mb-2 text-xs text-gray-700">
+                <h3 className="text-sm font-bold text-gray-800 mr-auto">Lịch sử đồng bộ</h3>
+                <label className="flex items-center gap-1">Từ <input type="date" value={from} onChange={e => setFrom(e.target.value)} className="border border-gray-300 rounded px-2 py-1" /></label>
+                <label className="flex items-center gap-1">Đến <input type="date" value={to} onChange={e => setTo(e.target.value)} className="border border-gray-300 rounded px-2 py-1" /></label>
+                <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={chiLoi} onChange={e => setChiLoi(e.target.checked)} /> Chỉ xem lỗi</label>
+              </div>
+              <div className="border border-gray-200 rounded-xl overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-gray-50 text-gray-600">
+                    <tr>{['Thời gian', 'Dữ liệu', 'Kết quả', 'Đã đồng bộ', 'Mất', 'Cách chạy', ''].map((h, i) => <th key={i} className="py-2 px-3 font-bold whitespace-nowrap">{h}</th>)}</tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {dong.length === 0 && <tr><td colSpan="7" className="py-8 text-center text-gray-500">{chiLoi ? 'Không có lỗi nào trong khoảng ngày này.' : 'Chưa có lượt đồng bộ nào trong khoảng ngày này.'}</td></tr>}
+                    {dong.map(l => (
+                      <React.Fragment key={l.id}>
+                        <tr className="align-top">
+                          <td className="py-2 px-3 whitespace-nowrap text-gray-700">{gioVN(l.bat_dau || l.tao_luc, true)}</td>
+                          <td className="py-2 px-3 whitespace-nowrap font-bold text-gray-800">{TEN_LENH_SYNC[l.lenh] || l.lenh}</td>
+                          <td className="py-2 px-3"><NhanSync tt={l.trang_thai} />{l.so_lan > 1 && <div className="text-gray-500 mt-1 whitespace-nowrap">chạy {l.so_lan} lần</div>}</td>
+                          <td className="py-2 px-3 text-gray-700">
+                            {l.so_dong != null && <div className="font-bold">{soVN(l.so_dong)} dòng</div>}
+                            {chiTiet(l) && <div className="text-gray-600">{chiTiet(l)}</div>}
+                            {l.loi && l.trang_thai !== 'xong' && <div className="text-red-700 break-words">{l.loi}</div>}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap text-gray-600">{thoiLuong(l.bat_dau, l.ket_thuc)}</td>
+                          <td className="py-2 px-3 whitespace-nowrap text-gray-600">{l.nguon === 'lich' ? 'Tự động' : 'Chạy tay'}{l.nguoi && <div className="text-gray-500">{l.nguoi}</div>}</td>
+                          <td className="py-2 px-3 text-right"><button onClick={() => xemLog(l.id)} className="text-blue-700 hover:underline font-bold whitespace-nowrap">{moLog && moLog.id === l.id ? 'Ẩn log' : 'Xem log'}</button></td>
+                        </tr>
+                        {moLog && moLog.id === l.id && (
+                          <tr><td colSpan="7" className="p-3 bg-gray-50"><pre className="text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-72 overflow-y-auto text-gray-800">{moLog.log}</pre></td></tr>
+                        )}
+                      </React.Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// Chữ tự to hết mức còn vừa khung cha, không cắt giữa từ. tyLe: phần trăm so với cỡ to nhất.
+// Kiểu chữ để inline và đo lại khi khung đổi kích thước, vì Tailwind CDN nạp class sau khi React vẽ xong.
+const coTheoKhung = new Map(); // chữ + kích thước khung → cỡ
+const coGanNhat = new Map();   // khoa + chữ → cỡ, để tem vẽ lại không bị nháy
+const ChuVuaKhung = ({ text, khoa, min = 16, max, tyLe = 100 }) => {
+  const ref = useRef(null);
+  const k = khoa + '|' + text;
+  const [co, setCo] = useState(() => coGanNhat.get(k));
+  React.useLayoutEffect(() => {
+    const el = ref.current, khung = el.parentElement;
+    const doLai = () => {
+      const cs = getComputedStyle(khung);
+      const cao = Math.floor(khung.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
+      const rong = Math.floor(khung.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+      if (cao <= 0 || rong <= 0) return;
+      const kk = `${rong}x${cao}|${max}|${text}`;
+      if (!coTheoKhung.has(kk)) {
+        const cu = el.style.cssText;
+        const vua = c => { el.style.fontSize = c + 'px'; return el.scrollHeight <= cao && el.scrollWidth <= el.clientWidth; };
+        el.style.width = Math.floor(rong * 0.97) + 'px'; // chừa 3% vì bản in đo chữ lệch đôi chút so với màn hình
+        el.style.overflowWrap = 'normal';
+        if (!vua(min)) el.style.overflowWrap = 'anywhere'; // có từ dài hơn cả khung thì mới cho cắt
+        let lo = min, hi = max;
+        while (lo < hi) { const g = Math.ceil((lo + hi) / 2); if (vua(g)) lo = g; else hi = g - 1; }
+        el.style.cssText = cu;
+        if (coTheoKhung.size > 5000) { coTheoKhung.clear(); coGanNhat.clear(); }
+        coTheoKhung.set(kk, lo);
+      }
+      coGanNhat.set(k, coTheoKhung.get(kk));
+      setCo(coTheoKhung.get(kk));
+    };
+    doLai();
+    const ro = new ResizeObserver(doLai);
+    ro.observe(khung);
+    return () => ro.disconnect();
+  }, [k, max]);
+  return (
+    <div ref={ref} style={{
+      width: '100%',
+      flexShrink: 0,
+      color: 'black',
+      textAlign: 'center',
+      letterSpacing: '0.025em',
+      fontSize: `${Math.max(min, Math.round((co || min) * tyLe / 100))}px`,
+      lineHeight: 1.25,
+      overflowWrap: 'anywhere',
+      whiteSpace: 'pre-line',
+      textWrap: 'balance',
+      fontFamily: "Tahoma, 'Segoe UI', Arial, sans-serif",
+      fontWeight: 'bold'
+    }}>{text}</div>
+  );
+};
+
 function App() {
   // Lark Auth & Tracking State
   const [currentUser, setCurrentUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [showStatsModal, setShowStatsModal] = useState(false);
+  const [showSyncModal, setShowSyncModal] = useState(false);
+  const [syncHomNay, setSyncHomNay] = useState(null);
+
+  // Admin: đọc trạng thái đồng bộ hôm nay cho chấm màu trên nút "Đồng bộ", 5 phút một lần
+  const laAdmin = !!(currentUser && currentUser.isAdmin);
+  useEffect(() => {
+    if (!laAdmin) return;
+    const tai = () => {
+      const d = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+      fetch(`/api/sync/logs?from=${d}&to=${d}`).then(r => (r.ok ? r.json() : null)).then(setSyncHomNay).catch(() => setSyncHomNay(null));
+    };
+    tai();
+    const t = setInterval(tai, 300000);
+    return () => clearInterval(t);
+  }, [laAdmin]);
 
   const checkAuth = async () => {
     try {
@@ -526,6 +799,10 @@ function App() {
   
   // Special Size Selector
   const [promoSize, setPromoSize] = useState('A6');
+  // Cỡ chữ nội dung CTKM trên tem BIG SALE: % so với cỡ to nhất vừa khung
+  const [coChuNoiDung, setCoChuNoiDung] = useState(() => {
+    try { const v = Number(localStorage.getItem('sakuko_co_chu_noi_dung')); return [100, 85, 70, 55].includes(v) ? v : 100; } catch (e) { return 100; }
+  });
 
   // Search state (for specific product search, optional now but keep for manual adding if needed)
   const [searchQuery, setSearchQuery] = useState('');
@@ -2088,8 +2365,6 @@ function App() {
 
   // 6. Tem Combo In Ngang (100x80) theo đúng bố cục mẫu SpecialPromo bo góc có thêm BIG SALE to
   const TemplateCombo80x100 = ({ product }) => {
-    const promoInfo = getPromoContentInfo(product.promoContent, '100x80');
-
     return (
       <div className="w-full h-full bg-white flex flex-col p-4 box-border relative text-black select-none" style={{ fontFamily: "Tahoma, 'Segoe UI', Arial, sans-serif" }}>
         <div className="w-full h-full border-[6px] rounded-[28px] border-black p-6 flex flex-col relative overflow-hidden justify-between">
@@ -2126,12 +2401,7 @@ function App() {
 
           {/* Nội dung chương trình khuyến mãi (Hero Center) */}
           <div className="flex-1 flex flex-col items-center justify-center text-center w-full overflow-hidden px-6 py-2 my-auto">
-            <div 
-              className="text-black text-center w-full max-w-full tracking-wide"
-              style={promoInfo.style}
-            >
-              {promoInfo.text}
-            </div>
+            <ChuVuaKhung text={chuanHoaNoiDung(product.promoContent)} khoa={`${promoSize}|${product.name}`} max={promoSize === 'A6' ? 220 : 180} tyLe={coChuNoiDung} />
           </div>
 
           {/* Chân tem: Mã vạch | Ngày áp dụng */}
@@ -2161,100 +2431,15 @@ function App() {
     );
   };
 
-  const getPromoContentInfo = (rawContent, size) => {
-    // Tự động chuẩn hóa dấu xuống dòng và khoảng trắng
-    const formatted = String(rawContent || '')
-      .replace(/\r\n/g, '\n')
-      .replace(/\n{2,}/g, '\n')
-      .replace(/([,;])([^\s])/g, '$1 $2')
-      .trim();
-    const len = formatted.length;
-    
-    let fontSize = 50;
-    let lineHeight = 1.35;
-
-    if (size === 'A6') {
-      // Khổ A6 dọc (1000px x 1414px), vùng nội dung rộng ~850px, cao ~950px
-      if (len <= 35) {
-        fontSize = 105;
-        lineHeight = 1.3;
-      } else if (len <= 65) {
-        fontSize = 88;
-        lineHeight = 1.32;
-      } else if (len <= 100) {
-        fontSize = 75;
-        lineHeight = 1.35;
-      } else if (len <= 140) {
-        fontSize = 64;
-        lineHeight = 1.38;
-      } else if (len <= 190) {
-        fontSize = 54;
-        lineHeight = 1.4;
-      } else {
-        fontSize = 44;
-        lineHeight = 1.38;
-      }
-    } else if (size === '100x80') {
-      // Khổ Ngang 100x80 (1000px x 800px), vùng nội dung rộng ~880px, cao ~450px
-      if (len <= 30) {
-        fontSize = 75;
-        lineHeight = 1.25;
-      } else if (len <= 55) {
-        fontSize = 62;
-        lineHeight = 1.28;
-      } else if (len <= 90) {
-        fontSize = 50;
-        lineHeight = 1.3;
-      } else if (len <= 140) {
-        fontSize = 42;
-        lineHeight = 1.32;
-      } else if (len <= 190) {
-        fontSize = 36;
-        lineHeight = 1.32;
-      } else {
-        fontSize = 30;
-        lineHeight = 1.3;
-      }
-    } else {
-      // Khổ A5 & A7 ngang (1000px x 707px), vùng nội dung rộng ~850px, cao ~420px
-      if (len <= 30) {
-        fontSize = 68;
-        lineHeight = 1.25;
-      } else if (len <= 55) {
-        fontSize = 55;
-        lineHeight = 1.28;
-      } else if (len <= 90) {
-        fontSize = 46;
-        lineHeight = 1.3;
-      } else if (len <= 140) {
-        fontSize = 38;
-        lineHeight = 1.32;
-      } else if (len <= 190) {
-        fontSize = 32;
-        lineHeight = 1.32;
-      } else {
-        fontSize = 26;
-        lineHeight = 1.3;
-      }
-    }
-
-    return {
-      text: formatted,
-      style: {
-        fontSize: `${fontSize}px`,
-        lineHeight: lineHeight,
-        overflowWrap: 'anywhere',
-        wordBreak: 'break-word',
-        whiteSpace: 'pre-line',
-        fontFamily: "Tahoma, 'Segoe UI', Arial, sans-serif",
-        fontWeight: 'bold'
-      }
-    };
-  };
+  // Chuẩn hóa dấu xuống dòng và khoảng trắng của nội dung CTKM
+  const chuanHoaNoiDung = (rawContent) => String(rawContent || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .replace(/([,;])([^\s])/g, '$1 $2')
+    .trim();
 
   const TemplateSpecialPromo = ({ product }) => {
     const isA6 = promoSize === 'A6';
-    const promoInfo = getPromoContentInfo(product.promoContent, promoSize);
 
     return (
       <div className="w-full h-full bg-white flex flex-col p-4 box-border relative select-none" style={{ fontFamily: "Tahoma, 'Segoe UI', Arial, sans-serif" }}>
@@ -2291,12 +2476,7 @@ function App() {
             
             {/* Promo Content Body */}
             <div className={`flex-1 flex flex-col items-center justify-center text-center w-full overflow-hidden ${isA6 ? 'px-8 py-4' : 'px-6 py-2'} my-auto`}>
-              <div 
-                className="text-black text-center w-full max-w-full tracking-wide"
-                style={promoInfo.style}
-              >
-                {promoInfo.text}
-              </div>
+              <ChuVuaKhung text={chuanHoaNoiDung(product.promoContent)} khoa={`${promoSize}|${product.name}`} max={promoSize === 'A6' ? 220 : 180} tyLe={coChuNoiDung} />
             </div>
             
             {/* Bottom Section */}
@@ -2594,6 +2774,22 @@ function App() {
                         <option value="A6">Khổ A6 (148 x 105 mm)</option>
                         <option value="A7">Khổ A7 (105 x 74 mm)</option>
                       </select>
+                      <label htmlFor="co-chu-noi-dung" className="block text-xs font-bold text-gray-700 mt-2.5 mb-1">Cỡ chữ nội dung khuyến mãi:</label>
+                      <select
+                        id="co-chu-noi-dung"
+                        value={coChuNoiDung}
+                        onChange={e => {
+                          const v = Number(e.target.value);
+                          setCoChuNoiDung(v);
+                          try { localStorage.setItem('sakuko_co_chu_noi_dung', v); } catch (err) {}
+                        }}
+                        className="w-full border border-gray-300 rounded p-2 text-sm bg-white outline-none"
+                      >
+                        <option value={100}>Tự động - to hết khung</option>
+                        <option value={85}>Lớn (85%)</option>
+                        <option value={70}>Vừa (70%)</option>
+                        <option value={55}>Nhỏ (55%)</option>
+                      </select>
                     </div>
                   )}
               </div>
@@ -2836,6 +3032,16 @@ function App() {
                           >
                             <svg className="w-3.5 h-3.5 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"></path></svg>
                             <span className="hidden sm:inline">Thống kê</span>
+                          </button>
+                        )}
+                        {currentUser.isAdmin && (
+                          <button
+                            onClick={() => setShowSyncModal(true)}
+                            title="Xem hôm nay đã đồng bộ dữ liệu Lark chưa (Chỉ Admin)"
+                            className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-1.5 px-2.5 rounded-lg flex items-center gap-1.5 transition-colors text-xs border border-slate-200"
+                          >
+                            <span className={`w-2.5 h-2.5 rounded-full ${mauChamSync(syncHomNay)}`}></span>
+                            <span>Đồng bộ</span>
                           </button>
                         )}
 
@@ -3260,6 +3466,7 @@ function App() {
 
         {/* Modal Thống kê Tracking */}
         <StatsModal isOpen={showStatsModal} onClose={() => setShowStatsModal(false)} />
+        <SyncModal isOpen={showSyncModal} onClose={() => setShowSyncModal(false)} onData={setSyncHomNay} />
     </div>
   );
 }

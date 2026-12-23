@@ -1,4 +1,6 @@
 const { Client } = require('pg');
+const { fetchLark } = require('./lark-fetch');
+const { baoKetQua } = require('./nhat-ky');
 require('dotenv').config({ path: __dirname + '/../.env' });
 
 // Database config
@@ -24,7 +26,7 @@ const TABLE_ID = process.env.LARK_TABLE_ID || 'tblYYTZwWwrVpHEM';
 let tenantAccessToken = '';
 
 async function getTenantAccessToken() {
-  const res = await fetch('https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal', {
+  const res = await fetchLark('https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json; charset=utf-8' },
     body: JSON.stringify({ app_id: APP_ID, app_secret: APP_SECRET })
@@ -39,7 +41,7 @@ async function layRecords(appToken, tableId, pageToken = '') {
   url.searchParams.append('page_size', '500');
   if (pageToken) url.searchParams.append('page_token', pageToken);
 
-  const res = await fetch(url.toString(), {
+  const res = await fetchLark(url.toString(), {
     method: 'GET',
     headers: {
       'Authorization': `Bearer ${tenantAccessToken}`,
@@ -145,21 +147,19 @@ async function sync() {
     await getTenantAccessToken();
     console.log('Got Tenant Access Token!');
 
-    console.log('Using Wiki token as App Token directly...');
     const appToken = WIKI_TOKEN;
-    console.log('App Token:', appToken);
 
     let hasMore = true;
     let pageToken = '';
     let total = 0;
     let skipped = 0;
+    let moi = 0;
 
     console.log('Syncing records...');
     
     // Fetch valid columns from DB
     const colResult = await client.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'items'");
     const validColumns = colResult.rows.map(r => r.column_name);
-    console.log('Valid DB columns:', validColumns);
     
     while (hasMore) {
       const data = await layRecords(appToken, TABLE_ID, pageToken);
@@ -189,9 +189,10 @@ async function sync() {
           ON CONFLICT (item_no) DO UPDATE SET
             ${setClause},
             updated_at = CURRENT_TIMESTAMP
+          RETURNING (xmax = 0) AS moi
         `;
 
-        await client.query(query, valuesToInsert);
+        if ((await client.query(query, valuesToInsert)).rows[0].moi) moi++;
         total++;
       }
 
@@ -203,9 +204,11 @@ async function sync() {
     const dbCountRes = await client.query("SELECT COUNT(*) FROM items");
     console.log(`Sync completed! Total processed: ${total}. Empty rows skipped: ${skipped}. Total in DB: ${dbCountRes.rows[0].count}`);
 
-    console.log(`Sync completed! Total records: ${total}`);
+    if (total === 0) throw new Error('Lark trả về 0 mặt hàng');
+    baoKetQua(total, [{ ten: 'Hàng mới', so: moi }, { ten: 'Cập nhật', so: total - moi }, { ten: 'Tổng trong hệ thống', so: Number(dbCountRes.rows[0].count) }]);
   } catch (err) {
     console.error('Sync failed:', err.message);
+    process.exitCode = 1;
   } finally {
     await client.end();
   }

@@ -1,0 +1,28 @@
+#!/bin/bash
+# Điều khiển Docker của riêng Xưởng tem. Cài tại /usr/local/sbin/xuongtem.
+set -euo pipefail
+[ "$EUID" = 0 ] || exec sudo /usr/local/sbin/xuongtem "$@"
+usage() {
+  cat <<'H'
+xuongtem status             xem trạng thái
+xuongtem deploy             build lại từ /home/sakuko/duanweb/xuongtem rồi chạy
+xuongtem start              bật, hoặc áp dụng cấu hình vừa sửa
+xuongtem stop               tắt, không mất dữ liệu
+xuongtem sync               đồng bộ Lark ngay (hàng hoá, cửa hàng, CTKM chung, CTKM CVS)
+xuongtem logs [web|lich|db] xem log trực tiếp (Ctrl+C để thoát)
+H
+  exit "${1:-0}"
+}
+D=/opt/xuongtem; cd "$D"
+dc() { env -u COMPOSE_FILE -u COMPOSE_PROFILES docker compose -f "$D/compose.yml" -p xuongtem "$@"; }
+[ $# -le 1 ] || { [ $# = 2 ] && [ "$1" = logs ]; } || usage 1 >&2
+case "${1:-help}" in
+  status) dc ps -a; dc logs --no-log-prefix --tail 5 lich ;;
+  deploy) dc build web; dc up -d --wait; dc ps ;;
+  start)  dc up -d --wait; dc ps ;;
+  stop)   dc stop ;;
+  sync)   dc exec -T lich node bot/dong-bo-hang-ngay.js --ngay ;;
+  logs)   case "${2:-web}" in web|lich|db) dc logs -f --tail 200 "${2:-web}" ;; *) usage 1 >&2 ;; esac ;;
+  help|-h|--help) usage ;;
+  *) usage 1 >&2 ;;
+esac

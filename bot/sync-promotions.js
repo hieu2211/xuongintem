@@ -1,4 +1,6 @@
 const { Client } = require('pg');
+const { fetchLark } = require('./lark-fetch');
+const { baoKetQua } = require('./nhat-ky');
 
 require('dotenv').config({ path: __dirname + '/../.env' });
 
@@ -21,7 +23,7 @@ const BASE_TOKEN = 'NQRgbb3EWaZRf3sCUxOlmP4rgee'; // Base Khuyến Mãi
 let tenantAccessToken = '';
 
 async function getTenantAccessToken() {
-  const res = await fetch('https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal', {
+  const res = await fetchLark('https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json; charset=utf-8' },
     body: JSON.stringify({ app_id: APP_ID, app_secret: APP_SECRET })
@@ -32,7 +34,7 @@ async function getTenantAccessToken() {
 }
 
 async function getTables() {
-  const res = await fetch(`https://open.larksuite.com/open-apis/bitable/v1/apps/${BASE_TOKEN}/tables`, {
+  const res = await fetchLark(`https://open.larksuite.com/open-apis/bitable/v1/apps/${BASE_TOKEN}/tables`, {
     headers: { 'Authorization': 'Bearer ' + tenantAccessToken }
   });
   const data = await res.json();
@@ -44,7 +46,7 @@ async function getRecords(tableId, pageToken = '') {
   let url = `https://open.larksuite.com/open-apis/bitable/v1/apps/${BASE_TOKEN}/tables/${tableId}/records?page_size=500`;
   if (pageToken) url += '&page_token=' + pageToken;
   
-  const res = await fetch(url, {
+  const res = await fetchLark(url, {
     headers: { 'Authorization': 'Bearer ' + tenantAccessToken }
   });
   const data = await res.json();
@@ -78,10 +80,11 @@ async function syncPromotions() {
     await client.connect();
     console.log('Connected to PostgreSQL');
 
-    // Create table if not exists (Drop and recreate to apply schema changes)
-    await client.query(`DROP TABLE IF EXISTS promotions;`);
+    // Nạp vào bảng tạm promotions_moi, xong hết mới thay bảng promotions.
+    // Lark lỗi giữa chừng thì dữ liệu đang dùng vẫn còn nguyên.
+    await client.query(`DROP TABLE IF EXISTS promotions_moi;`);
     await client.query(`
-      CREATE TABLE promotions (
+      CREATE TABLE promotions_moi (
         id SERIAL PRIMARY KEY,
         month_table VARCHAR(255),
         barcode VARCHAR(255),
@@ -104,7 +107,7 @@ async function syncPromotions() {
       );
     `);
 
-    console.log('Recreated promotions data table with new schema.');
+    console.log('Created temporary promotions table.');
 
     console.log('Authenticating with Lark API...');
     await getTenantAccessToken();
@@ -115,6 +118,7 @@ async function syncPromotions() {
     console.log(`Found ${tables.length} tables:`, tables.map(t => t.name).join(', '));
 
     let totalInserted = 0;
+    const theoThang = [];
 
     for (const table of tables) {
       console.log(`\nSyncing table: ${table.name} (${table.table_id})`);
@@ -158,7 +162,7 @@ async function syncPromotions() {
           const business_status = safeString(f['Trạng thái KD']);
 
           await client.query(`
-            INSERT INTO promotions (
+            INSERT INTO promotions_moi (
               month_table, barcode, item_name, category, retail_price, promo_price, 
               promo_content, discount_percent, discount_amount, start_date, end_date, 
               scope, fc_start_date, fc_end_date, promo_type, goods_status, promo_period, business_status
@@ -176,13 +180,18 @@ async function syncPromotions() {
         hasMore = data.has_more;
         pageToken = data.page_token;
       }
+      theoThang.push({ ten: table.name, so: tableRecordCount });
       console.log(`Finished table ${table.name}. Inserted ${tableRecordCount} records.`);
     }
 
+    if (totalInserted === 0) throw new Error('Lark trả về 0 dòng khuyến mãi, giữ nguyên dữ liệu cũ');
+    await client.query('BEGIN; DROP TABLE IF EXISTS promotions; ALTER TABLE promotions_moi RENAME TO promotions; COMMIT;');
     console.log(`\nSync completed! Total records inserted across all tables: ${totalInserted}`);
+    baoKetQua(totalInserted, theoThang);
 
   } catch (err) {
     console.error('Lỗi Sync:', err);
+    process.exitCode = 1;
   } finally {
     await client.end();
   }

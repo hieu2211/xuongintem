@@ -1,0 +1,3 @@
+# Script chay tren Linux, luon giu LF
+deploy/aifarm/** text eol=lf
+.dockerignore text eol=lf

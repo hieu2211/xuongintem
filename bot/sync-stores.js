@@ -1,4 +1,6 @@
 const { Client } = require('pg');
+const { fetchLark } = require('./lark-fetch');
+const { baoKetQua } = require('./nhat-ky');
 require('dotenv').config({ path: __dirname + '/../.env' });
 
 const dbConfig = {
@@ -21,7 +23,7 @@ const TABLE_ID = 'tblwva4IuWIvP17f';
 let tenantAccessToken = '';
 
 async function getTenantAccessToken() {
-  const res = await fetch('https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal', {
+  const res = await fetchLark('https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json; charset=utf-8' },
     body: JSON.stringify({ app_id: APP_ID, app_secret: APP_SECRET })
@@ -35,7 +37,7 @@ async function getRecords(tableId, pageToken = '') {
   let url = `https://open.larksuite.com/open-apis/bitable/v1/apps/${BASE_TOKEN}/tables/${tableId}/records?page_size=500`;
   if (pageToken) url += '&page_token=' + pageToken;
   
-  const res = await fetch(url, {
+  const res = await fetchLark(url, {
     headers: { 'Authorization': 'Bearer ' + tenantAccessToken }
   });
   const data = await res.json();
@@ -45,7 +47,7 @@ async function getRecords(tableId, pageToken = '') {
 
 async function getFields(tableId) {
   const url = `https://open.larksuite.com/open-apis/bitable/v1/apps/${BASE_TOKEN}/tables/${tableId}/fields`;
-  const res = await fetch(url, {
+  const res = await fetchLark(url, {
     headers: { 'Authorization': 'Bearer ' + tenantAccessToken }
   });
   const data = await res.json();
@@ -70,7 +72,7 @@ async function getFields(tableId) {
   // Load from target table for Lookup fields
   try {
     const url2 = `https://open.larksuite.com/open-apis/bitable/v1/apps/${BASE_TOKEN}/tables/tblmdxhDFEJvnyXC/fields`;
-    const res2 = await fetch(url2, {
+    const res2 = await fetchLark(url2, {
       headers: { 'Authorization': 'Bearer ' + tenantAccessToken }
     });
     const data2 = await res2.json();
@@ -107,9 +109,10 @@ async function syncStores() {
     await client.connect();
     console.log('Connected to PostgreSQL');
 
-    await client.query(`DROP TABLE IF EXISTS stores;`);
+    // Nạp vào bảng tạm, xong hết mới thay bảng stores (Lark lỗi thì dữ liệu cũ còn nguyên)
+    await client.query(`DROP TABLE IF EXISTS stores_moi;`);
     await client.query(`
-      CREATE TABLE stores (
+      CREATE TABLE stores_moi (
         id SERIAL PRIMARY KEY,
         store_name VARCHAR(255),
         status VARCHAR(255),
@@ -118,7 +121,7 @@ async function syncStores() {
         layer02 VARCHAR(255)
       );
     `);
-    console.log('Recreated stores table.');
+    console.log('Created temporary stores table.');
 
     console.log('Authenticating with Lark API...');
     await getTenantAccessToken();
@@ -132,6 +135,7 @@ async function syncStores() {
     let hasMore = true;
     let pageToken = '';
     let totalInserted = 0;
+    let cvs = 0;
 
     while (hasMore) {
       const data = await getRecords(TABLE_ID, pageToken);
@@ -155,7 +159,7 @@ async function syncStores() {
         if (!layer01 || (!layer01.includes('BL OFFLINE') && !layer01.includes('CVS OFFLINE'))) continue;
 
         await client.query(`
-          INSERT INTO stores (
+          INSERT INTO stores_moi (
             store_name, status, branch, layer01, layer02
           ) VALUES ($1, $2, $3, $4, $5)
         `, [
@@ -163,16 +167,21 @@ async function syncStores() {
         ]);
         
         totalInserted++;
+        if (/^CVS/i.test(store_name.trim())) cvs++;
       }
 
       hasMore = data.has_more;
       pageToken = data.page_token;
     }
 
+    if (totalInserted === 0) throw new Error('Lark trả về 0 cửa hàng, giữ nguyên dữ liệu cũ');
+    await client.query('BEGIN; DROP TABLE IF EXISTS stores; ALTER TABLE stores_moi RENAME TO stores; COMMIT;');
     console.log(`\nSync completed! Total stores inserted: ${totalInserted}`);
+    baoKetQua(totalInserted, [{ ten: 'Cửa hàng CVS', so: cvs }, { ten: 'Cửa hàng khác', so: totalInserted - cvs }]);
 
   } catch (err) {
     console.error('Lỗi Sync:', err);
+    process.exitCode = 1;
   } finally {
     await client.end();
   }

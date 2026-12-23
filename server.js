@@ -7,6 +7,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const bwipjs = require('bwip-js');
 const { CREATE_SQL: CVS_CREATE_SQL } = require('./bot/sync-cvs-promotions');
+const { CREATE_SQL: SYNC_LOG_SQL, LENH: LENH_SYNC, DANG_CHAY_SQL } = require('./bot/nhat-ky');
 
 const app = express();
 const port = process.env.PORT || 4200;
@@ -91,6 +92,7 @@ async function initAuthTables() {
     `);
     // Bảng CTKM riêng chuỗi CVS (dữ liệu do bot/sync-cvs-promotions.js nạp)
     await pool.query(CVS_CREATE_SQL);
+    await pool.query(SYNC_LOG_SQL);
     // Đảm bảo admin gốc (theo open_id/email trong cấu hình) luôn là Admin
     await pool.query(
       `UPDATE users SET role = 'admin'
@@ -466,7 +468,7 @@ app.get('/api/auth/lark/callback', async (req, res) => {
 
   try {
     // 1. Lấy app_access_token từ Lark
-    const tokenRes = await fetch('https://open.larksuite.com/open-apis/auth/v3/app_access_token/internal', {
+    const tokenRes = await fetchLark('https://open.larksuite.com/open-apis/auth/v3/app_access_token/internal', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -481,7 +483,7 @@ app.get('/api/auth/lark/callback', async (req, res) => {
     const appAccessToken = tokenData.app_access_token;
 
     // 2. Đổi mã code lấy user_access_token qua OIDC endpoint
-    const oidcRes = await fetch('https://open.larksuite.com/open-apis/authen/v1/oidc/access_token', {
+    const oidcRes = await fetchLark('https://open.larksuite.com/open-apis/authen/v1/oidc/access_token', {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${appAccessToken}`,
@@ -499,7 +501,7 @@ app.get('/api/auth/lark/callback', async (req, res) => {
     const userAccessToken = oidcData.data.access_token;
 
     // 3. Lấy thông tin tài khoản người dùng Lark
-    const userRes = await fetch('https://open.larksuite.com/open-apis/authen/v1/user_info', {
+    const userRes = await fetchLark('https://open.larksuite.com/open-apis/authen/v1/user_info', {
       headers: { 'Authorization': `Bearer ${userAccessToken}` }
     });
     const userData = await userRes.json();
@@ -730,12 +732,80 @@ app.post('/api/tracking/set-role', requireAdmin, async (req, res) => {
   }
 });
 
+// Nhật ký đồng bộ Lark (Chỉ Admin). from/to: YYYY-MM-DD theo giờ VN
+app.get('/api/sync/logs', requireAdmin, async (req, res) => {
+  const from = DATE_RE.test(req.query.from || '') ? req.query.from : null;
+  const to = DATE_RE.test(req.query.to || '') ? req.query.to : null;
+  try {
+    const logs = await pool.query(
+      `SELECT id, luot, nguon, nguoi, lenh, trang_thai, so_lan, so_dong, ket_qua, loi, bat_dau, ket_thuc, tao_luc,
+              to_char(tao_luc AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD') AS ngay
+       FROM sync_logs
+       WHERE ($1::text IS NULL OR tao_luc >= ($1::date)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
+         AND ($2::text IS NULL OR tao_luc < ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
+       ORDER BY tao_luc DESC, id LIMIT 2000`, [from, to]);
+    const dangChay = (await pool.query(DANG_CHAY_SQL)).rows[0].dang_chay;
+    // Không còn lượt nào chạy mà dòng vẫn dở dang: lượt đó đã bị ngắt (tắt máy, cập nhật bản mới)
+    if (!dangChay) for (const l of logs.rows) {
+      if (l.trang_thai === 'cho' || l.trang_thai === 'dang_chay') { l.trang_thai = 'loi'; l.loi = 'Bị ngắt giữa chừng'; }
+    }
+    res.json({
+      dangChay,
+      homNay: new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10),
+      gioChay: process.env.DONG_BO_LUC || null,
+      logs: logs.rows
+    });
+  } catch (err) {
+    console.error('Lỗi lấy nhật ký đồng bộ:', err);
+    res.status(500).json({ error: 'DB error' });
+  }
+});
+
+// Admin bấm đồng bộ tay: { lenh } để chạy một luồng, bỏ trống để chạy cả 4. Tiến độ xem ở /api/sync/logs
+let dangGoiSync = false;
+app.post('/api/sync/run', requireAdmin, async (req, res) => {
+  const lenh = (req.body || {}).lenh;
+  if (lenh !== undefined && !LENH_SYNC.includes(lenh)) return res.status(400).json({ error: 'Luồng đồng bộ không hợp lệ' });
+  if (dangGoiSync) return res.status(409).json({ error: 'Đang có một lượt đồng bộ chạy, vui lòng chờ xong' });
+  dangGoiSync = true;
+  try {
+    if ((await pool.query(DANG_CHAY_SQL)).rows[0].dang_chay) {
+      dangGoiSync = false;
+      return res.status(409).json({ error: 'Đang có một lượt đồng bộ chạy, vui lòng chờ xong' });
+    }
+    const ten = (await pool.query('SELECT name FROM users WHERE id = $1', [req.adminUser.id])).rows[0].name;
+    const args = [path.join(__dirname, 'bot', 'dong-bo-hang-ngay.js'), '--ngay', `--nguoi=${ten}`];
+    if (lenh) args.push(`--lenh=${lenh}`);
+    const p = spawn(process.execPath, args, { cwd: __dirname, stdio: ['ignore', 'inherit', 'inherit'] });
+    p.on('error', e => { dangGoiSync = false; console.error('Không chạy được đồng bộ:', e.message); });
+    p.on('exit', () => { dangGoiSync = false; });
+    res.status(202).json({ success: true });
+  } catch (err) {
+    dangGoiSync = false;
+    console.error('Lỗi chạy đồng bộ tay:', err);
+    res.status(500).json({ error: 'Không chạy được đồng bộ' });
+  }
+});
+
+// Log chi tiết của một lệnh (Chỉ Admin)
+app.get('/api/sync/logs/:id', requireAdmin, async (req, res) => {
+  if (!/^\d{1,9}$/.test(req.params.id)) return res.status(400).json({ error: 'Mã không hợp lệ' });
+  try {
+    const r = await pool.query('SELECT log FROM sync_logs WHERE id = $1', [req.params.id]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Không tìm thấy' });
+    res.json({ log: r.rows[0].log || '' });
+  } catch (err) {
+    console.error('Lỗi lấy log đồng bộ:', err);
+    res.status(500).json({ error: 'DB error' });
+  }
+});
+
 // ==========================================
 // 3. ĐỒNG BỘ CTKM CVS HẰNG NGÀY
 // ==========================================
 // Đặt CVS_SYNC_DAILY_AT=HH:MM (giờ Việt Nam) trong .env để server tự chạy bot/sync-cvs-promotions.js
 // mỗi ngày. Bảng tháng mới trên Lark (vd "1.2027 CTKM CVS") sẽ tự được thêm vào ở lần chạy kế tiếp.
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 let cvsSyncRunning = false;
 
 function runCvsSync() {
