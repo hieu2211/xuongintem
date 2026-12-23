@@ -19,8 +19,15 @@ const CREATE_SQL = `
     ket_thuc TIMESTAMPTZ,
     tao_luc TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
+  ALTER TABLE sync_logs ADD COLUMN IF NOT EXISTS nguoi VARCHAR(255);
   CREATE INDEX IF NOT EXISTS idx_sync_logs_tao_luc ON sync_logs(tao_luc DESC);
 `;
+
+const LENH = ['sync-lark-db.js', 'sync-stores.js', 'sync-promotions.js', 'sync-cvs-promotions.js'];
+const KHOA = 42001107; // khoá trong Postgres: hai lượt đồng bộ không chạy chồng nhau
+// Có lượt đồng bộ nào đang giữ khoá không (chỉ xem, không lấy khoá)
+const DANG_CHAY_SQL = `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted AND classid = 0
+  AND objid = ${KHOA} AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) AS dang_chay`;
 
 // Lệnh đồng bộ gọi hàm này khi xong: soDong là số dòng nhận từ Lark, chiTiet là các cặp { ten, so }
 function baoKetQua(soDong, chiTiet = []) {
@@ -32,4 +39,4 @@ function docKetQua(out) {
   try { return dong ? JSON.parse(dong.slice(DAU.length)) : null; } catch { return null; }
 }
 
-module.exports = { CREATE_SQL, DAU, baoKetQua, docKetQua };
+module.exports = { CREATE_SQL, DAU, LENH, KHOA, DANG_CHAY_SQL, baoKetQua, docKetQua };

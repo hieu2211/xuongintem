@@ -1,20 +1,20 @@
 // Đồng bộ dữ liệu Lark hằng ngày: hàng hoá, cửa hàng, CTKM chung, CTKM CVS (chạy lần lượt).
 //   node bot/dong-bo-hang-ngay.js          chờ tới giờ DONG_BO_LUC (HH:MM giờ VN, mặc định 06:00), lặp mỗi ngày
 //   node bot/dong-bo-hang-ngay.js --ngay   chạy một lượt ngay rồi thoát (mã thoát 1 nếu có lệnh lỗi)
+//     --lenh=sync-stores.js                chỉ chạy một lệnh; --nguoi=TEN ghi tên người bấm vào nhật ký
 // Lệnh nào lỗi thì thử lại tối đa 3 lần; lệnh lỗi không chặn các lệnh còn lại.
 // Mỗi lệnh ghi một dòng vào bảng sync_logs để admin xem trên web.
 const path = require('path');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const { Client } = require('pg');
-const { CREATE_SQL, DAU, docKetQua } = require('./nhat-ky');
+const { CREATE_SQL, DAU, LENH, KHOA, docKetQua } = require('./nhat-ky');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
-const LENH = ['sync-lark-db.js', 'sync-stores.js', 'sync-promotions.js', 'sync-cvs-promotions.js'];
 const SO_LAN = 3;
-const NGHI_MS = Number(process.env.DONG_BO_NGHI_MS || 5 * 60 * 1000);
+// Nghỉ giữa các lần thử lại: chạy theo lịch 5 phút, chạy tay 20 giây vì có người đang chờ
+const nghiMs = nguon => Number(process.env.DONG_BO_NGHI_MS || (nguon === 'tay' ? 20 : 300) * 1000);
 const HAN_MS = 30 * 60 * 1000;
-const KHOA = 42001107; // khoá trong Postgres: hai lượt đồng bộ không chạy chồng nhau
 const VN = 7 * 60 * 60 * 1000;
 
 const cho = ms => new Promise(r => setTimeout(r, ms));
@@ -38,7 +38,7 @@ function chay(file) {
 // Bỏ dòng máy đọc và dòng quảng cáo của dotenv, chỉ giữ phần cuối
 const gonLog = s => s.split('\n').filter(l => !l.startsWith(DAU) && !l.startsWith('◇')).join('\n').trim().slice(-6000);
 
-async function motLuot(nguon) {
+async function motLuot(nguon, dsLenh = LENH, nguoi = null) {
   const db = new Client({
     host: process.env.DB_HOST || 'localhost', port: Number(process.env.DB_PORT || 5432),
     user: process.env.DB_USER || 'postgres', password: process.env.DB_PASSWORD, database: process.env.DB_NAME || 'sakuko_tem',
@@ -56,9 +56,9 @@ async function motLuot(nguon) {
     // Đang giữ khoá nên không có lượt nào khác chạy: dòng còn dở là của lượt bị ngắt (tắt máy, deploy)
     await ghi("UPDATE sync_logs SET trang_thai = 'loi', loi = 'Bị ngắt giữa chừng', ket_thuc = NOW() WHERE trang_thai IN ('cho', 'dang_chay')");
     const luot = crypto.randomUUID();
-    await ghi("INSERT INTO sync_logs (luot, nguon, lenh, trang_thai) SELECT $1, $2, l, 'cho' FROM unnest($3::text[]) WITH ORDINALITY AS t(l, i) ORDER BY i", [luot, nguon, LENH]);
+    await ghi("INSERT INTO sync_logs (luot, nguon, nguoi, lenh, trang_thai) SELECT $1, $2, $4, l, 'cho' FROM unnest($3::text[]) WITH ORDINALITY AS t(l, i) ORDER BY i", [luot, nguon, dsLenh, nguoi]);
     const loi = [];
-    for (const f of LENH) {
+    for (const f of dsLenh) {
       let ok = false, toanBo = '';
       for (let lan = 1; lan <= SO_LAN && !ok; lan++) {
         log(`▶ ${f} (lần ${lan}/${SO_LAN})`);
@@ -71,12 +71,12 @@ async function motLuot(nguon) {
         await ghi(`UPDATE sync_logs SET trang_thai = $3, so_dong = $4, ket_qua = $5, loi = $6, log = $7,
           ket_thuc = CASE WHEN $8 THEN NOW() END WHERE luot = $1 AND lenh = $2`,
           [luot, f, ok ? 'xong' : xong ? 'loi' : 'dang_chay', kq ? kq.soDong : null, kq ? JSON.stringify(kq.chiTiet) : null, r.loi, toanBo.slice(-20000), xong]);
-        if (!ok && lan < SO_LAN) await cho(NGHI_MS);
+        if (!ok && lan < SO_LAN) await cho(nghiMs(nguon));
       }
       log(ok ? `✅ ${f}` : `❌ ${f} lỗi cả ${SO_LAN} lần, dữ liệu cũ vẫn giữ nguyên`);
       if (!ok) loi.push(f);
     }
-    log(loi.length ? `KẾT THÚC, LỖI: ${loi.join(', ')}` : `KẾT THÚC, cả ${LENH.length} lệnh đều xong`);
+    log(loi.length ? `KẾT THÚC, LỖI: ${loi.join(', ')}` : `KẾT THÚC, cả ${dsLenh.length} lệnh đều xong`);
     return loi.length === 0;
   } finally {
     await db.end().catch(() => {});
@@ -91,7 +91,13 @@ function conLai(hh, mm, now = Date.now()) {
 }
 
 async function main() {
-  if (process.argv.includes('--ngay')) { process.exitCode = (await motLuot('tay')) ? 0 : 1; return; }
+  if (process.argv.includes('--ngay')) {
+    const ts = ten => { const a = process.argv.find(x => x.startsWith(`--${ten}=`)); return a ? a.slice(ten.length + 3) : null; };
+    const lenh = ts('lenh');
+    if (lenh !== null && !LENH.includes(lenh)) { console.error(`Không có lệnh "${lenh}". Chọn: ${LENH.join(', ')}`); process.exit(1); }
+    process.exitCode = (await motLuot('tay', lenh ? [lenh] : LENH, ts('nguoi'))) ? 0 : 1;
+    return;
+  }
   const gio = process.env.DONG_BO_LUC || '06:00';
   const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(gio);
   if (!m) { console.error(`DONG_BO_LUC="${gio}" không hợp lệ, cần HH:MM`); process.exit(1); }

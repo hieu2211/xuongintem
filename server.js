@@ -7,7 +7,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const bwipjs = require('bwip-js');
 const { CREATE_SQL: CVS_CREATE_SQL } = require('./bot/sync-cvs-promotions');
-const { CREATE_SQL: SYNC_LOG_SQL } = require('./bot/nhat-ky');
+const { CREATE_SQL: SYNC_LOG_SQL, LENH: LENH_SYNC, DANG_CHAY_SQL } = require('./bot/nhat-ky');
 
 const app = express();
 const port = process.env.PORT || 4200;
@@ -738,13 +738,19 @@ app.get('/api/sync/logs', requireAdmin, async (req, res) => {
   const to = DATE_RE.test(req.query.to || '') ? req.query.to : null;
   try {
     const logs = await pool.query(
-      `SELECT id, luot, nguon, lenh, trang_thai, so_lan, so_dong, ket_qua, loi, bat_dau, ket_thuc, tao_luc,
+      `SELECT id, luot, nguon, nguoi, lenh, trang_thai, so_lan, so_dong, ket_qua, loi, bat_dau, ket_thuc, tao_luc,
               to_char(tao_luc AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD') AS ngay
        FROM sync_logs
        WHERE ($1::text IS NULL OR tao_luc >= ($1::date)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
          AND ($2::text IS NULL OR tao_luc < ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
        ORDER BY tao_luc DESC, id LIMIT 2000`, [from, to]);
+    const dangChay = (await pool.query(DANG_CHAY_SQL)).rows[0].dang_chay;
+    // Không còn lượt nào chạy mà dòng vẫn dở dang: lượt đó đã bị ngắt (tắt máy, cập nhật bản mới)
+    if (!dangChay) for (const l of logs.rows) {
+      if (l.trang_thai === 'cho' || l.trang_thai === 'dang_chay') { l.trang_thai = 'loi'; l.loi = 'Bị ngắt giữa chừng'; }
+    }
     res.json({
+      dangChay,
       homNay: new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10),
       gioChay: process.env.DONG_BO_LUC || null,
       logs: logs.rows
@@ -752,6 +758,32 @@ app.get('/api/sync/logs', requireAdmin, async (req, res) => {
   } catch (err) {
     console.error('Lỗi lấy nhật ký đồng bộ:', err);
     res.status(500).json({ error: 'DB error' });
+  }
+});
+
+// Admin bấm đồng bộ tay: { lenh } để chạy một luồng, bỏ trống để chạy cả 4. Tiến độ xem ở /api/sync/logs
+let dangGoiSync = false;
+app.post('/api/sync/run', requireAdmin, async (req, res) => {
+  const lenh = (req.body || {}).lenh;
+  if (lenh !== undefined && !LENH_SYNC.includes(lenh)) return res.status(400).json({ error: 'Luồng đồng bộ không hợp lệ' });
+  if (dangGoiSync) return res.status(409).json({ error: 'Đang có một lượt đồng bộ chạy, vui lòng chờ xong' });
+  dangGoiSync = true;
+  try {
+    if ((await pool.query(DANG_CHAY_SQL)).rows[0].dang_chay) {
+      dangGoiSync = false;
+      return res.status(409).json({ error: 'Đang có một lượt đồng bộ chạy, vui lòng chờ xong' });
+    }
+    const ten = (await pool.query('SELECT name FROM users WHERE id = $1', [req.adminUser.id])).rows[0].name;
+    const args = [path.join(__dirname, 'bot', 'dong-bo-hang-ngay.js'), '--ngay', `--nguoi=${ten}`];
+    if (lenh) args.push(`--lenh=${lenh}`);
+    const p = spawn(process.execPath, args, { cwd: __dirname, stdio: ['ignore', 'inherit', 'inherit'] });
+    p.on('error', e => { dangGoiSync = false; console.error('Không chạy được đồng bộ:', e.message); });
+    p.on('exit', () => { dangGoiSync = false; });
+    res.status(202).json({ success: true });
+  } catch (err) {
+    dangGoiSync = false;
+    console.error('Lỗi chạy đồng bộ tay:', err);
+    res.status(500).json({ error: 'Không chạy được đồng bộ' });
   }
 });
 
@@ -773,7 +805,7 @@ app.get('/api/sync/logs/:id', requireAdmin, async (req, res) => {
 // ==========================================
 // Đặt CVS_SYNC_DAILY_AT=HH:MM (giờ Việt Nam) trong .env để server tự chạy bot/sync-cvs-promotions.js
 // mỗi ngày. Bảng tháng mới trên Lark (vd "1.2027 CTKM CVS") sẽ tự được thêm vào ở lần chạy kế tiếp.
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 let cvsSyncRunning = false;
 
 function runCvsSync() {
